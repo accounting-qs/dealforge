@@ -1,7 +1,7 @@
 # Task Spec: lead_list
 
 **Pipeline stage:** 2 — parallel with `brand_scrape`, `webinar_titles`, `roi_model`
-**Depends on:** `extract` completed (`jobs.extracted_data` populated)
+**Depends on:** `extract` completed (`jobs.extracted_data` populated), and `tam_estimate` settled when it exists. Since 2026-11-27 the search ORs in the Market Research TAM's ready-now keywords (see `specs/tam_research.md` §13).
 **Blocks:** Nothing downstream
 **Primary goal:** turn a Fireflies-derived brief into a commercially credible top-25 lead list
 **Reality standard:** a human rep should look at the first page and say “yes, these are the kinds of people and companies this prospect should target”

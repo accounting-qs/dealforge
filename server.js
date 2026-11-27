@@ -240,6 +240,10 @@ try {
   WEBINAR_FALLBACK_FORMAT  = fs.readFileSync(path.join(PROMPTS_DIR,   'webinar_titles_fallback_format.txt'), 'utf8');
   console.log('[Prompts] Loaded webinar title templates');
 } catch(e) { console.warn('[Prompts] Could not load webinar templates:', e.message); }
+let TAM_RESEARCH_SYSTEM = '';
+try {
+  TAM_RESEARCH_SYSTEM = fs.readFileSync(path.join(PROMPTS_DIR, 'tam_research_system.txt'), 'utf8');
+} catch(e) { console.warn('[Prompts] Could not load tam_research_system.txt:', e.message); }
 try {
   ROI_MODEL_TEMPLATE       = fs.readFileSync(path.join(TEMPLATES_DIR, 'roi_model.html'),       'utf8');
   CALENDAR_VISUAL_TEMPLATE = fs.readFileSync(path.join(TEMPLATES_DIR, 'calendar_visual.html'), 'utf8');
@@ -966,7 +970,9 @@ function applyIcpPatch(existingData, body) {
 //
 // Paths:
 //   job.portal_version   'v1' | 'v2'          job.rep   rep slug | null
-//   job.tam_method       'apollo' | 'llm' | 'llm_pure' (then rerun TAM)
+//   job.tam_method       'research' | 'apollo' | 'llm' | 'llm_pure' (then rerun TAM)
+//   job.tam_notes        free text the research method reads (rep's TAM figures)
+//   job.use_research_filters  true | false — lead search adds the research's ready-now keywords (then rerun Apollo)
 //   prospect.<email|name|company|website|linkedin_url>
 //   brief.<section>.<field>   sections: BRIEF_SECTIONS
 //   icp.<apollo filter>       ICP_FIELDS (then rerun Apollo)
@@ -1078,10 +1084,23 @@ async function applyFieldChanges(jobId, changes) {
         if (slug && !(await getRepBySlug(slug))) { reject(`unknown rep slug "${slug}" — see list_sales_reps`); continue; }
         columns.rep_name = slug || null;
       } else if (parts[1] === 'tam_method') {
-        if (!['apollo', 'llm', 'llm_pure'].includes(value)) { reject('expects "apollo", "llm" or "llm_pure"'); continue; }
+        if (!TAM_METHODS.includes(value)) { reject('expects "research", "apollo", "llm" or "llm_pure"'); continue; }
         data.tam_method = value;
         touched.add('tam_method');
-      } else { reject('unknown job field — use portal_version, rep or tam_method'); continue; }
+      } else if (parts[1] === 'tam_notes') {
+        // Rep's own TAM knowledge (figures per industry, countries served, what
+        // to leave out). The research method reads it and credits the rep.
+        const v = value == null ? '' : String(value).trim().slice(0, 2000);
+        if (v) data.tam_notes = v; else delete data.tam_notes;
+        touched.add('tam_notes');
+      } else if (parts[1] === 'use_research_filters') {
+        // Whether the lead search adds the TAM research's ready-now keywords
+        // (specs/tam_research.md §13). On by default; stored only when off.
+        const on = value === true || value === 'true' ? true : value === false || value === 'false' ? false : null;
+        if (on === null) { reject('expects true or false'); continue; }
+        if (on) delete data.research_filters_off; else data.research_filters_off = true;
+        touched.add('use_research_filters');
+      } else { reject('unknown job field — use portal_version, rep, tam_method, tam_notes or use_research_filters'); continue; }
       applied.push({ path: rawPath, value }); continue;
     }
 
@@ -1141,6 +1160,8 @@ async function applyFieldChanges(jobId, changes) {
   const next = [];
   if (icpChanged) next.push('Apollo filters changed: rerun_apollo refreshes the lead list and TAM (spends Apollo credits).');
   if (touched.has('tam_method')) next.push('TAM method changed: rerun_tam recomputes the headline TAM.');
+  if (touched.has('tam_notes')) next.push('TAM notes saved: rerun_tam with tam_method "research" uses them.');
+  if (touched.has('use_research_filters')) next.push('Research keywords setting changed: rerun_apollo refreshes the lead list with it (spends Apollo credits).');
   if (touched.has('brief')) next.push('Brief changed: copy already generated from it is not rewritten — regenerate_webinar_titles for new invite copy, or start_or_continue_pipeline to rebuild everything.');
   if (columns.prospect_website || columns.prospect_linkedin_url) next.push('Website/LinkedIn changed: start_or_continue_pipeline rebuilds brand and host research from them.');
 
@@ -1208,6 +1229,8 @@ async function readEditableFields(job, tasks) {
       portal_version: job.portal_version || 'v1',
       rep: job.rep_name || null,
       tam_method: ext.tam_method || 'apollo',
+      tam_notes: { value: ext.tam_notes || null, write: 'job.tam_notes' },
+      use_research_filters: { value: ext.research_filters_off !== true, write: 'job.use_research_filters' },
       status: job.status
     },
     prospect: {
@@ -1246,7 +1269,7 @@ async function readEditableFields(job, tasks) {
       write: 'case_studies.<surface> = [airtable_record_id, …] | "auto" | "none"; case_studies.<invite|webinar>.opens_on = "yours" | id'
     },
     override_meanings: OVERRIDE_KEY_DOCS,
-    how_to_write: 'PATCH /api/jobs/:id/fields {"changes":{"<path>":value}} — paths: job.portal_version|rep|tam_method, prospect.<field>, brief.<section>.<field>, icp.<apollo filter>, override.<key> (or the write paths shown above). "" or null clears an override back to the AI value.'
+    how_to_write: 'PATCH /api/jobs/:id/fields {"changes":{"<path>":value}} — paths: job.portal_version|rep|tam_method|tam_notes|use_research_filters, prospect.<field>, brief.<section>.<field>, icp.<apollo filter>, override.<key> (or the write paths shown above). "" or null clears an override back to the AI value.'
   };
 }
 
@@ -1277,6 +1300,10 @@ const TASK_NAMES = {
   extract: 'Brief', prospect_research: 'Host research', lead_list: 'Lead list', brand_scrape: 'Brand',
   webinar_titles: 'Invite copy', roi_model: 'ROI model', tam_estimate: 'TAM estimate', calendar_visual: 'Calendar page'
 };
+// TAM methods a job can use. 'research' (Market Research, web-sourced, the
+// default for new jobs) · 'llm' (AI Grounded, broadened Apollo slices) ·
+// 'llm_pure' (AI Estimate, no Apollo) · 'apollo' (Apollo's exact count).
+const TAM_METHODS = ['research', 'llm', 'llm_pure', 'apollo'];
 const TASK_DEFAULT_SECONDS = {
   extract: 45, prospect_research: 40, lead_list: 120, brand_scrape: 45,
   webinar_titles: 90, roi_model: 10, tam_estimate: 45, calendar_visual: 30
@@ -1314,9 +1341,11 @@ function etaText(sec) {
 }
 
 async function jobProgress(job, tasks) {
-  const typical = await typicalTaskSeconds();
+  const typical = { ...(await typicalTaskSeconds()) };
   const now = Date.now();
   const ext = job.extracted_data || {};
+  // History medians mix the fast TAM methods with the web-researched one.
+  if (ext.tam_method === 'research') typical.tam_estimate = Math.max(typical.tam_estimate || 0, TAM_RESEARCH_TYPICAL_SECONDS);
   const gen = ext._generated || {};
   const byType = {};
   (tasks || []).forEach(t => { byType[t.task_type] = t; });
@@ -3370,8 +3399,15 @@ function isRetryableClaudeError(err) {
 // (3 × 70s + 2s + 5s ≈ 217s) stays under the frontend's stall guard (~252s).
 const CLAUDE_ATTEMPT_TIMEOUT_MS = 70 * 1000;
 
-async function claudeMessage(anthropic, params, label = 'claude') {
-  const MAX_ATTEMPTS = 3;
+async function claudeMessage(anthropic, params, label = 'claude', opts = {}) {
+  // opts.timeoutMs / opts.maxAttempts / opts.beta / opts.deadlineAt: long
+  // server-tool calls (the web-searching TAM research) need more than the 70s
+  // default per attempt, the beta endpoint for the refusal-fallback header, and
+  // a hard deadline: an attempt never runs past it, and no retry starts with
+  // too little time left to finish (a retry restarts the whole research).
+  const MAX_ATTEMPTS = opts.maxAttempts || 3;
+  const ATTEMPT_TIMEOUT_MS = opts.timeoutMs || CLAUDE_ATTEMPT_TIMEOUT_MS;
+  const endpoint = opts.beta ? anthropic.beta.messages : anthropic.messages;
   const BACKOFFS = [2000, 5000]; // between attempt 1→2 and 2→3
   // Last line of defence: a lone surrogate anywhere in the prompt is a hard,
   // non-retryable 400 from the API. Scrub before the first attempt.
@@ -3386,10 +3422,19 @@ async function claudeMessage(anthropic, params, label = 'claude') {
     // at the transport layer, so a plain request is simplest and reliable. Retry
     // remains as cheap insurance against a genuine transient blip.
     const t0 = Date.now();
+    let attemptTimeout = ATTEMPT_TIMEOUT_MS;
+    if (opts.deadlineAt) {
+      attemptTimeout = Math.min(attemptTimeout, opts.deadlineAt - t0);
+      if (attemptTimeout < (opts.minAttemptMs || 30000)) {
+        trail.push(`a${attempt}:skipped(deadline)`);
+        if (!lastErr) lastErr = new Error('deadline reached before the request could start');
+        break;
+      }
+    }
     try {
-      const msg = await anthropic.messages.create(params, {
+      const msg = await endpoint.create(params, {
         maxRetries: 0, // we own the retry loop; don't let the SDK double-retry
-        signal: AbortSignal.timeout(CLAUDE_ATTEMPT_TIMEOUT_MS)
+        signal: AbortSignal.timeout(attemptTimeout)
       });
       if (attempt > 1) console.warn(`[${label}] Claude OK on attempt ${attempt}/${MAX_ATTEMPTS}`);
       return msg;
@@ -6913,7 +6958,15 @@ async function handleLeadList(task, job) {
     return null; // signal needs_input — worker will not mark completed
   }
 
-  const result = await fetchLeadsFromApollo(icp);
+  // Ready-now research keywords widen the keyword filter (lead_list waits for
+  // tam_estimate, so the research is here when the job used that method).
+  const { icp: searchIcp, info: researchFilters } =
+    researchLeadFilters(icp, await getJobTamResearch(job.id), brief);
+  if (researchFilters.applied) {
+    console.log(`[lead_list] +${researchFilters.keywords_added.length} research keywords from ${researchFilters.industries.length} ready-now industries`);
+  }
+
+  const result = await fetchLeadsFromApollo(searchIcp);
   const rawLeads = result?.leads || [];
 
   // Build the apollo_id → enriched_lead cache from previous jobs for this same
@@ -6936,7 +6989,7 @@ async function handleLeadList(task, job) {
   // icp.apollo_titles", `[]` means "the search genuinely ran without titles —
   // do not balance by titles Apollo never queried."
   const { leads, sizeFallback, titleMix } = await finalizeLeadList(
-    rawLeads, icp, enrichmentCache, null,
+    rawLeads, searchIcp, enrichmentCache, null,
     result?.finalPayload ? (result.finalPayload.person_titles || []) : undefined);
   console.log(`[lead_list] Dedup: ${rawLeads.length} → ${leads.length} unique-company leads (size fallback: ${sizeFallback || 'none'})`);
 
@@ -6968,6 +7021,7 @@ async function handleLeadList(task, job) {
     lead_warning: leadWarning,
     title_mix: titleMix,                               // achieved split across the rep's titles
     tamSource: 'apollo_api_live',
+    research_filters: researchFilters,                 // keywords added from the TAM research (spec tam_research §13)
     apollo_diagnostics: {
       wasRelaxed: result?.wasRelaxed || false,
       relaxationLog: result?.relaxationLog || [],
@@ -6975,7 +7029,8 @@ async function handleLeadList(task, job) {
       uniqueCompanies,
       lead_warning: leadWarning,
       title_mix: titleMix,
-      adjacent_total: result?.adjacent_total ?? null
+      adjacent_total: result?.adjacent_total ?? null,
+      research_filters: researchFilters
     }
   };
 }
@@ -7082,6 +7137,347 @@ async function estimateTamPure(icp) {
   }
 }
 
+// ── Market Research TAM (tam_method='research') ──────────────────────────────
+// Runs our TAM-calculator skill (prompts/tam_research_system.txt): Claude finds
+// the buyer, breaks umbrella industries into sub-industries, adds adjacent ones,
+// checks geography, and sizes each industry from fresh public statistics via
+// web search. The headline is the ready-now total. Each industry carries
+// Apollo-ready filters plus a free Apollo people count as a quality marker.
+// See specs/tam_research.md.
+// Model for the research call, chosen in Settings → Pipeline (pipeline_config).
+// Falls back to the default when the table/row is missing or unreadable.
+const TAM_RESEARCH_MODELS = {
+  'claude-opus-5-5':   { label: 'Claude Opus 5.5',   note: 'Deepest research. About $1.70 per job.' },
+  'claude-sonnet-5-5': { label: 'Claude Sonnet 5.5', note: 'About half the token cost. About $0.95 per job.' }
+};
+const TAM_RESEARCH_MODEL_DEFAULT = 'claude-sonnet-5-5';
+let _pipelineConfigCache = { at: 0, value: null };
+async function getPipelineConfig({ fresh = false } = {}) {
+  if (!fresh && _pipelineConfigCache.value && Date.now() - _pipelineConfigCache.at < 60 * 1000) return _pipelineConfigCache.value;
+  const out = { tam_research_model: TAM_RESEARCH_MODEL_DEFAULT, updated_at: null, stored: false };
+  try {
+    const r = await supabaseRequest('GET', '/rest/v1/pipeline_config?order=id.asc&limit=1');
+    const row = r.status < 400 && Array.isArray(r.body) ? r.body[0] : null;
+    if (row) {
+      out.stored = true;
+      out.updated_at = row.updated_at || null;
+      if (TAM_RESEARCH_MODELS[row.tam_research_model]) out.tam_research_model = row.tam_research_model;
+    }
+  } catch (e) { console.warn('[pipeline_config] read failed, using defaults:', e.message); }
+  _pipelineConfigCache = { at: Date.now(), value: out };
+  return out;
+}
+const TAM_RESEARCH_TYPICAL_SECONDS = 240;
+const TAM_RESEARCH_MAX_CONTINUATIONS = 4;
+const TAM_RESEARCH_DEADLINE_MS = 7 * 60 * 1000;  // stays under the 10-min stuck-task reset
+const TAM_APOLLO_RANGES = ['1,10', '11,50', '51,200', '201,500', '501,1000', '1001,10000', '10001,50000', '50001+'];
+
+function tamResearchBrief(job) {
+  const b = job.extracted_data || {};
+  const pick = (o, keys) => {
+    const out = {};
+    keys.forEach(k => { if (o && o[k] != null && o[k] !== '') out[k] = o[k]; });
+    return out;
+  };
+  const brief = {
+    prospect: pick(b.prospect || {}, ['company', 'offering_name', 'offer_description', 'business_model']),
+    icp: pick(b.icp || {}, ['role', 'target_audience_type', 'apollo_titles', 'apollo_keyword', 'industry',
+      'company_size', 'apollo_employee_ranges', 'apollo_geography', 'company_revenue']),
+    angle: pick(b.angle || {}, ['pain', 'result', 'proof']),
+    verbatim: b.verbatim || {},
+    situation: pick(b.situation || {}, ['current_lead_gen', 'revenue_range', 'team_size']),
+    context: b.context || {}
+  };
+  if (typeof b.tam_notes === 'string' && b.tam_notes.trim()) brief.rep_notes = b.tam_notes.trim().slice(0, 2000);
+  let website = (b.prospect && b.prospect.website) || job.prospect_website || null;
+  if (website) {
+    website = String(website).trim();
+    if (!/^https?:\/\//i.test(website)) website = 'https://' + website.replace(/^\/+/, '');
+  }
+  return { brief, website };
+}
+
+// Whether the brief says enough about the buyer to research anything.
+function tamResearchHasBuyer(brief) {
+  const icp = brief.icp || {};
+  return !!(icp.role || icp.industry || icp.apollo_keyword ||
+    (Array.isArray(icp.apollo_titles) && icp.apollo_titles.length) ||
+    (brief.prospect && brief.prospect.offer_description));
+}
+
+function cleanStrList(v, cap = 25, maxLen = 80) {
+  if (!Array.isArray(v)) return [];
+  const seen = new Set(), out = [];
+  for (const x of v) {
+    if (typeof x !== 'string') continue;
+    const t = x.trim().slice(0, maxLen);
+    if (!t || seen.has(t.toLowerCase())) continue;
+    seen.add(t.toLowerCase()); out.push(t);
+    if (out.length >= cap) break;
+  }
+  return out;
+}
+
+function cleanCount(v) {
+  const n = Math.round(Number(typeof v === 'string' ? parseHumanNumber(v) : v));
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+// Validates the model's research JSON (spec §6) and recomputes every total
+// server-side. Returns null when nothing usable is left.
+function normalizeTamResearch(raw, sourcesSeen) {
+  if (!raw || typeof raw !== 'object' || !Array.isArray(raw.industries)) return null;
+  const str = (v, n = 300) => (typeof v === 'string' && v.trim()) ? v.trim().slice(0, n) : null;
+  const byName = new Map();
+  for (const ind of raw.industries) {
+    if (!ind || typeof ind !== 'object') continue;
+    const name = str(ind.name, 140);
+    const tam = cleanCount(ind.tam);
+    if (!name || !tam) { console.warn(`[tam_research] dropping industry without a name/count: ${JSON.stringify(ind).slice(0, 120)}`); continue; }
+    const origin = ind.origin === 'named' ? 'named' : 'inferred';
+    let readiness = ['ready_now', 'ready_soon', 'to_confirm'].includes(ind.readiness) ? ind.readiness : 'to_confirm';
+    if (readiness === 'ready_now' && origin === 'inferred') readiness = 'to_confirm';
+    const bf = ind.best_fit && typeof ind.best_fit === 'object' ? { label: str(ind.best_fit.label, 100), count: cleanCount(ind.best_fit.count) } : null;
+    const lg = ind.later_geography && typeof ind.later_geography === 'object' ? { label: str(ind.later_geography.label, 100), count: cleanCount(ind.later_geography.count) } : null;
+    const a = ind.apollo && typeof ind.apollo === 'object' ? ind.apollo : {};
+    const sources = (Array.isArray(ind.sources) ? ind.sources : [])
+      .filter(x => x && typeof x.url === 'string' && /^https?:\/\//i.test(x.url))
+      .slice(0, 5)
+      .map(x => ({ title: str(x.title, 140) || x.url.slice(0, 140), url: x.url.slice(0, 500), seen: sourcesSeen ? sourcesSeen.has(x.url) : undefined }));
+    const clean = {
+      name, tam,
+      unit: ind.unit === 'companies' ? 'companies' : 'people',
+      geography: str(ind.geography, 120),
+      origin, readiness,
+      readiness_note: str(ind.readiness_note, 200),
+      best_fit: bf && bf.count ? bf : null,
+      later_geography: lg && lg.count ? lg : null,
+      rep_supplied: ind.rep_supplied === true,
+      note: str(ind.note, 300),
+      sources,
+      apollo: {
+        industries: cleanStrList(a.industries),
+        employee_ranges: cleanStrList(a.employee_ranges).filter(r => TAM_APOLLO_RANGES.includes(r)),
+        exclude_keywords: cleanStrList(a.exclude_keywords),
+        core_keywords: cleanStrList(a.core_keywords),
+        broad_keywords: cleanStrList(a.broad_keywords),
+        buyer_titles: cleanStrList(a.buyer_titles, 10)
+      },
+      apollo_count: null
+    };
+    const key = name.toLowerCase();
+    if (!byName.has(key) || byName.get(key).tam < tam) byName.set(key, clean);
+  }
+  const industries = [...byName.values()].sort((x, y) => y.tam - x.tam);
+  if (!industries.length) return null;
+
+  const sum = (list, withLater) => {
+    const units = [...new Set(list.map(i => i.unit))];
+    const count = list.reduce((acc, i) => acc + i.tam + (withLater && i.later_geography ? i.later_geography.count : 0), 0);
+    return { count, units };
+  };
+  const geo = raw.geography && typeof raw.geography === 'object' ? raw.geography : {};
+  const geoNow = cleanStrList(geo.ready_now, 20), geoLater = cleanStrList(geo.later, 20);
+  const totals = {
+    ready_now:  { ...sum(industries.filter(i => i.readiness === 'ready_now'), false),  geography: geoNow.join(', ') || null },
+    ready_soon: { ...sum(industries.filter(i => i.readiness === 'ready_soon'), false), geography: geoNow.join(', ') || null },
+    full:       { ...sum(industries, true), geography: [...geoNow, ...geoLater].join(', ') || null }
+  };
+  let confidence = Number(raw.confidence);
+  if (!Number.isFinite(confidence) || confidence < 1 || confidence > 10) confidence = null;
+  return {
+    common_thread: str(raw.common_thread, 400),
+    excluded: str(raw.excluded, 400),
+    to_confirm: cleanStrList(raw.to_confirm, 8, 240),
+    geography: { summary: str(geo.summary, 200), ready_now: geoNow, later: geoLater },
+    confidence,
+    industries,
+    totals,
+    mixed_units: Object.values(totals).some(t => t.units.length > 1)
+  };
+}
+
+// One research run: the web-searching Claude call (resuming pause_turn), then
+// normalization. Throws on failure so the caller can fall back.
+async function runTamResearch(job) {
+  if (!TAM_RESEARCH_SYSTEM) throw new Error('tam_research_system.txt not loaded');
+  const { brief, website } = tamResearchBrief(job);
+  const anthropic = makeAnthropic();
+  const model = (await getPipelineConfig()).tam_research_model;
+  const userText = `PROSPECT BRIEF (from the discovery call):\n${JSON.stringify(brief, null, 2)}\n\n`
+    + (website ? `PROSPECT WEBSITE: ${website}\n\n` : 'PROSPECT WEBSITE: none given\n\n')
+    + 'Research and size this prospect\'s TAM, then reply with only the JSON.';
+  const messages = [{ role: 'user', content: userText }];
+  const params = {
+    model,
+    max_tokens: 16000,
+    thinking: { type: 'adaptive' },
+    output_config: { effort: 'medium' },
+    betas: ['server-side-fallback-2026-07-01'],
+    fallbacks: 'default',
+    system: TAM_RESEARCH_SYSTEM,
+    tools: [
+      { type: 'web_search_20260209', name: 'web_search', max_uses: 22 },
+      { type: 'web_fetch_20260209', name: 'web_fetch', max_uses: 6 }
+    ]
+  };
+  const t0 = Date.now();
+  let msg, searches = 0, fetches = 0;
+  const usage = { input_tokens: 0, output_tokens: 0 };
+  const sourcesSeen = new Set();
+  const toolErrors = [];
+  const deadlineAt = t0 + TAM_RESEARCH_DEADLINE_MS;
+  for (let turn = 0; turn <= TAM_RESEARCH_MAX_CONTINUATIONS; turn++) {
+    if (deadlineAt - Date.now() < 60000) break;
+    // A retry only starts if at least 3 minutes remain: a research turn takes
+    // ~3 min, and an aborted one is billed and wasted.
+    msg = await claudeMessage(anthropic, { ...params, messages }, 'tam_research',
+      { beta: true, maxAttempts: 2, timeoutMs: TAM_RESEARCH_DEADLINE_MS, deadlineAt, minAttemptMs: turn === 0 ? 180000 : 60000 });
+    if (msg.usage) { usage.input_tokens += msg.usage.input_tokens || 0; usage.output_tokens += msg.usage.output_tokens || 0; }
+    for (const block of msg.content || []) {
+      if (block.type === 'server_tool_use' && block.name === 'web_search') searches++;
+      if (block.type === 'server_tool_use' && block.name === 'web_fetch') fetches++;
+      if (block.type === 'web_search_tool_result') {
+        if (Array.isArray(block.content)) block.content.forEach(r => { if (r && r.url) sourcesSeen.add(r.url); });
+        else if (block.content && block.content.error_code) toolErrors.push(block.content.error_code);
+      }
+      if (block.type === 'web_fetch_tool_result' && block.content && block.content.error_code) toolErrors.push('fetch:' + block.content.error_code);
+      if (block.type === 'text' && Array.isArray(block.citations)) block.citations.forEach(c => { if (c && c.url) sourcesSeen.add(c.url); });
+    }
+    if (msg.stop_reason !== 'pause_turn') break;
+    // Resume: resend the conversation with the paused assistant turn; the API
+    // continues from the trailing server_tool_use (no extra "continue" message).
+    if (messages.length > 1 && messages[messages.length - 1].role === 'assistant') messages.pop();
+    messages.push({ role: 'assistant', content: msg.content });
+  }
+  if (!msg) throw new Error('research did not run (deadline)');
+  if (msg.stop_reason === 'refusal') throw new Error('research refused by the model');
+  // Web search switched off for the org / no search ever succeeded.
+  if (!searches || (toolErrors.length && !sourcesSeen.size)) {
+    const err = new Error(`web search unavailable (${toolErrors.join(',') || 'no searches ran'})`);
+    err.code = 'web_search_unavailable';
+    throw err;
+  }
+  const texts = (msg.content || []).filter(b => b.type === 'text' && b.text);
+  let raw = null;
+  for (let i = texts.length - 1; i >= 0 && !raw; i--) raw = extractJsonObject(texts[i].text);
+  if (!raw) raw = extractJsonObject(texts.map(b => b.text).join('\n'));
+  const research = normalizeTamResearch(raw, sourcesSeen);
+  if (!research) throw new Error(`research returned no usable industries (stop_reason ${msg.stop_reason})`);
+  research.model = msg.model || model;
+  research.web_searches = searches;
+  research.web_fetches = fetches;
+  research.usage = usage;
+  research.seconds = Math.round((Date.now() - t0) / 1000);
+  research.researched_at = new Date().toISOString();
+  console.log(`[tam_research] ${research.industries.length} industries, ready-now ${research.totals.ready_now.count}, full ${research.totals.full.count}, ${searches} searches, ${usage.input_tokens}in/${usage.output_tokens}out tokens, ${research.seconds}s`);
+  return research;
+}
+
+// Free Apollo people counts per B2B industry (rep-only "found in Apollo"
+// marker). Sequential so we stay polite with Apollo; failures leave null.
+async function addApolloCountsToResearch(research, icp) {
+  if (!process.env.APOLLO_API_KEY) return;
+  const b2c = icp && icp.target_audience_type === 'b2c';
+  const geo = research.geography.ready_now.length ? research.geography.ready_now
+    : (Array.isArray(icp && icp.apollo_geography) ? icp.apollo_geography : []);
+  for (const ind of research.industries) {
+    const a = ind.apollo;
+    const tags = cleanStrList([...a.industries, ...a.core_keywords, ...a.broad_keywords], 40);
+    if (b2c || !tags.length || !a.buyer_titles.length) continue;
+    const payload = { person_titles: a.buyer_titles, q_organization_keyword_tags: tags };
+    if (geo.length) payload.organization_locations = geo;
+    if (a.employee_ranges.length) payload.organization_num_employees_ranges = a.employee_ranges;
+    try {
+      const n = await apolloCountForPayload(sanitizeApolloPayload(payload).payload);
+      ind.apollo_count = Number.isFinite(n) ? n : null;
+    } catch (e) { console.warn(`[tam_research] Apollo count for "${ind.name}" failed: ${e.message}`); }
+  }
+}
+
+// ── Research filters → lead-list search (specs/tam_research.md §13) ─────────
+// The call usually yields one umbrella keyword ("wholesale distribution"); the
+// research names the sub-industries and the words those companies use about
+// themselves. The ready-now industries' keywords are OR-ed into the lead search
+// (search only — never written back to the ICP chips or the industry label).
+const RESEARCH_KEYWORD_CAP = 40;
+async function getJobTamResearch(jobId) {
+  if (!jobId) return null;
+  try {
+    const r = await supabaseRequest('GET',
+      `/rest/v1/tasks?job_id=eq.${jobId}&task_type=eq.tam_estimate&select=output_data&limit=1`);
+    const t = r.status < 400 && Array.isArray(r.body) ? r.body[0] : null;
+    return (t && t.output_data && t.output_data.research) || null;
+  } catch (e) {
+    console.warn('[lead_list] reading the TAM research failed:', e.message);
+    return null;
+  }
+}
+// Returns { icp, info }: icp is the search ICP (a copy when filters were added),
+// info is what lands in lead_list output as research_filters.
+function researchLeadFilters(icp, research, ext = {}) {
+  icp = icp || {};
+  const info = { applied: false, reason: null, keywords_added: [], industries: [],
+                 researched_at: (research && research.researched_at) || null };
+  const skip = reason => ({ icp, info: { ...info, reason } });
+  if (!research || !Array.isArray(research.industries)) return skip('no_research');
+  if (ext && ext.research_filters_off === true) return skip('turned_off');
+  if (icp.target_audience_type === 'b2c') return skip('b2c');
+  const ready = research.industries.filter(i => i && i.readiness === 'ready_now' && i.apollo);
+  if (!ready.length) return skip('no_ready_now_industries');
+
+  const translated = icp.apollo_payload && typeof icp.apollo_payload === 'object'
+    && Object.keys(icp.apollo_payload).length > 0;
+  const rawBase = translated ? icp.apollo_payload.q_organization_keyword_tags : icp.apollo_keyword;
+  const base = (Array.isArray(rawBase) ? rawBase : (typeof rawBase === 'string' ? [rawBase] : []))
+    .map(v => String(v == null ? '' : v).trim()).filter(Boolean);
+  // Apollo ORs keyword tags: adding to an existing list widens the search, but
+  // adding to an empty one would narrow a search the rep left open on purpose.
+  if (!base.length) return skip('no_keyword_filter');
+
+  const seen = new Set(base.map(v => v.toLowerCase()));
+  const added = [], industries = [];
+  for (const ind of ready) {
+    let used = false;
+    for (const k of [...(ind.apollo.core_keywords || []), ...(ind.apollo.broad_keywords || [])]) {
+      if (base.length + added.length >= RESEARCH_KEYWORD_CAP) break;
+      const v = String(k == null ? '' : k).trim();
+      if (!v || seen.has(v.toLowerCase())) continue;
+      seen.add(v.toLowerCase());
+      added.push(v);
+      used = true;
+    }
+    if (used) industries.push(ind.name);
+  }
+  if (!added.length) return skip('nothing_new');
+  const merged = base.concat(added);
+  const out = { ...icp };
+  if (translated) out.apollo_payload = { ...icp.apollo_payload, q_organization_keyword_tags: merged };
+  else out.apollo_keyword = merged;
+  return { icp: out, info: { ...info, applied: true, keywords_added: added, industries } };
+}
+
+// tam_method='research' branch of handleTamEstimate. Returns the task output,
+// or null (caller falls back to the grounded path) with the reason attached.
+async function estimateTamResearch(job, icp) {
+  const research = await runTamResearch(job);
+  await addApolloCountsToResearch(research, icp);
+  let basis = 'ready_now';
+  let tamTotal = research.totals.ready_now.count;
+  if (!(tamTotal > 0)) { basis = 'full'; tamTotal = research.totals.full.count; }
+  return {
+    tam_total: tamTotal,
+    tam_floor: null,
+    recommendedOutreach: computeRecommendedOutreach(tamTotal),
+    tam_source: 'llm_market_research',
+    headline_basis: basis,
+    confidence: research.confidence,
+    reasoning: research.common_thread,
+    slices: [],
+    research
+  };
+}
+
 async function handleTamEstimate(task, job) {
   const brief = job.extracted_data || {};
   const icp   = normalizeIcpTitles(brief.icp || {});
@@ -7093,6 +7489,27 @@ async function handleTamEstimate(task, job) {
   // path (that would override the rep's explicit "no Apollo" choice, and could
   // throw when APOLLO_API_KEY is unset). On failure it marks needs_input and the
   // portal falls back to Apollo's lead_list total.
+  // ── Market Research branch (tam_method='research') ── also before the Apollo
+  // gates (it can size B2C audiences from public statistics). On any failure it
+  // falls through to the grounded Apollo path below, with the reason recorded.
+  let researchError = null;
+  if (tamMethod === 'research') {
+    const { brief: rb } = tamResearchBrief(job);
+    if (!tamResearchHasBuyer(rb)) {
+      if (task?.id) await needsInputTask(task.id, 'Not enough about the buyer to research a TAM');
+      return null;
+    }
+    try {
+      const out = await estimateTamResearch(job, icp);
+      console.log(`[tam_estimate] research TAM=${out.tam_total} (${out.headline_basis}), outreach=${out.recommendedOutreach}/mo`);
+      return out;
+    } catch (e) {
+      if (e.claudeErrorKind === 'billing' || e.claudeErrorKind === 'auth') throw e;   // operator problem — surface it
+      researchError = e.code || (e.message || 'error').slice(0, 200);
+      console.warn(`[tam_estimate] research failed (${researchError}) — falling back to AI Grounded`);
+    }
+  }
+
   if (tamMethod === 'llm_pure') {
     const pure = await estimateTamPure(icp);
     if (pure) {
@@ -7278,7 +7695,7 @@ async function handleTamEstimate(task, job) {
   const recommendedOutreach = computeRecommendedOutreach(tamTotal);
   console.log(`[tam_estimate] TAM=${tamTotal} (floor=${tamFloor}, median of [${broadVals.join(',')}], src=${tamSource}), outreach=${recommendedOutreach}/mo`);
 
-  return {
+  const result = {
     tam_total: tamTotal,
     tam_floor: tamFloor,
     recommendedOutreach,
@@ -7287,6 +7704,8 @@ async function handleTamEstimate(task, job) {
     reasoning: (plan && typeof plan.reasoning === 'string') ? plan.reasoning.slice(0, 400) : null,
     slices
   };
+  if (researchError) result.research_error = researchError;
+  return result;
 }
 
 async function handleWebinarTitles(task, job) {
@@ -7524,8 +7943,9 @@ async function checkAndSpawnStageTasks(jobId) {
   // market is too small to bother with" — a disqualification caused by how the
   // filters were drawn, not by the market. Reps land in the 50-100k band by hand
   // (Ryan's TrackDeep portal showed 55k against an Apollo-narrow 23k). So when
-  // the exact count comes in under the floor, run the grounded LLM TAM, which
-  // probes real Apollo slices, rather than leave the small number standing.
+  // the exact count comes in under the floor, run the Market Research TAM
+  // (industry-by-industry sizing from public statistics, falling back to the
+  // grounded Apollo slices), rather than leave the small number standing.
   //
   // Only for method 'apollo' — the AI methods already do this — and never when
   // the rep has set tam_total by hand.
@@ -7538,11 +7958,11 @@ async function checkAndSpawnStageTasks(jobId) {
     if (method2 === 'apollo' && !manualTam) {
       const total = Number(byType['lead_list'].output_data && byType['lead_list'].output_data.total);
       if (Number.isFinite(total) && total > 0 && total < TAM_ESCALATION_FLOOR) {
-        console.log(`[orchestrator] Apollo TAM ${total} below floor ${TAM_ESCALATION_FLOOR} — escalating to grounded LLM TAM`);
+        console.log(`[orchestrator] Apollo TAM ${total} below floor ${TAM_ESCALATION_FLOOR} — escalating to Market Research TAM`);
         await supabaseRequest('PATCH', `/rest/v1/jobs?id=eq.${jobId}`, {
           extracted_data: {
             ...ext2,
-            tam_method: 'llm',
+            tam_method: 'research',
             // Recorded so the portal can badge it and nobody wonders why the
             // method changed on its own.
             _tam_auto_escalated: { from: 'apollo', apollo_total: total, floor: TAM_ESCALATION_FLOOR, at: new Date().toISOString() }
@@ -7607,13 +8027,29 @@ async function checkAndSpawnStageTasks(jobId) {
 const WORKER_CONCURRENCY = Math.max(1, Number(process.env.WORKER_CONCURRENCY) || 4);
 const STEP_DEPENDS_ON = {
   brand_scrape:    ['extract'],
-  lead_list:       ['extract'],
+  lead_list:       ['extract', 'tam_estimate'],                         // reads the research keywords (tam_research §13)
   roi_model:       ['extract'],
   tam_estimate:    ['extract'],
   webinar_titles:  ['extract', 'brand_scrape', 'prospect_research'],   // reads brand_data + research_data
   calendar_visual: ['webinar_titles', 'brand_scrape', 'prospect_research']
 };
 const ONE_AT_A_TIME_GROUPS = [['lead_list', 'tam_estimate']];          // both search Apollo
+// A research-method tam_estimate is mostly web research (3-4 min) with a few
+// free Apollo counts at the end, so it runs outside the Apollo lane. Holding
+// the lane would park every other job's lead list behind it.
+const TAM_RESEARCH_LANE = 'tam_estimate:research';
+async function getResearchTamJobIds(jobIds) {
+  if (!jobIds.length) return new Set();
+  try {
+    const r = await supabaseRequest('GET',
+      `/rest/v1/jobs?id=in.(${jobIds.join(',')})&select=id,tam_method:extracted_data->>tam_method`);
+    const rows = Array.isArray(r.body) ? r.body : [];
+    return new Set(rows.filter(j => j.tam_method === 'research').map(j => j.id));
+  } catch (e) {
+    console.warn('[worker] reading TAM methods failed — keeping TAM in the Apollo lane:', e.message);
+    return new Set();
+  }
+}
 const STEP_SETTLED = ['completed', 'failed', 'needs_input', 'skipped'];
 
 // A dependency that was never created doesn't hold a step back (as before).
@@ -7643,7 +8079,7 @@ function withJobLock(jobId, fn) {
   return run;
 }
 
-const runningTasks = new Map();   // task id → task_type, for steps running in this process
+const runningTasks = new Map();   // task id → task_type (or TAM_RESEARCH_LANE), for steps running in this process
 let schedulerBusy = false, rescanRequested = false;
 let workerStopping = false;       // set on SIGTERM: a step finishing while we drain must not claim more
 
@@ -7658,15 +8094,19 @@ async function processNextTask() {
     const jobTasks = {};
     (await getTasksForJobs([...new Set(pending.map(t => t.job_id))]))
       .forEach(t => { (jobTasks[t.job_id] = jobTasks[t.job_id] || []).push(t); });
+    const researchTamJobs = await getResearchTamJobIds(
+      [...new Set(pending.filter(t => t.task_type === 'tam_estimate').map(t => t.job_id))]);
 
     for (const task of pending) {             // oldest first, as before
       if (runningTasks.size >= WORKER_CONCURRENCY) break;
       if (runningTasks.has(task.id)) continue;  // recovery reset it while it still runs here
       if (!stepReady(task, jobTasks[task.job_id] || [])) continue;
-      const group = ONE_AT_A_TIME_GROUPS.find(g => g.includes(task.task_type));
+      const lane = (task.task_type === 'tam_estimate' && researchTamJobs.has(task.job_id))
+        ? TAM_RESEARCH_LANE : task.task_type;
+      const group = ONE_AT_A_TIME_GROUPS.find(g => g.includes(lane));
       if (group && [...runningTasks.values()].some(type => group.includes(type))) continue;
       if (!(await claimTask(task.id))) continue; // another instance took it (deploy overlap)
-      runningTasks.set(task.id, task.task_type);
+      runningTasks.set(task.id, lane);
       runTask(task)
         .catch(e => console.error('[worker] Uncaught error:', e.message))
         .finally(() => {
@@ -8728,6 +9168,53 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  // ── GET /api/admin/pipeline-config — pipeline settings (Settings → Pipeline) ──
+  if (req.method === 'GET' && urlPath === '/api/admin/pipeline-config') {
+    setCors(res);
+    try {
+      const c = await getPipelineConfig({ fresh: true });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ...c, tam_research_models: TAM_RESEARCH_MODELS, tam_research_model_default: TAM_RESEARCH_MODEL_DEFAULT }));
+    } catch (e) {
+      console.error('[GET /api/admin/pipeline-config]', e.message);
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: e.message }));
+    }
+    return;
+  }
+
+  // ── PUT /api/admin/pipeline-config — save pipeline settings (singleton) ──────
+  if (req.method === 'PUT' && urlPath === '/api/admin/pipeline-config') {
+    setCors(res);
+    try {
+      const body  = await parseBody(req);
+      const patch = { updated_at: new Date().toISOString() };
+      if (body.tam_research_model !== undefined) {
+        if (!TAM_RESEARCH_MODELS[body.tam_research_model]) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: `tam_research_model must be one of ${Object.keys(TAM_RESEARCH_MODELS).join(', ')}` }));
+          return;
+        }
+        patch.tam_research_model = body.tam_research_model;
+      }
+      const existing = await supabaseRequest('GET', '/rest/v1/pipeline_config?order=id.asc&limit=1');
+      if (existing.status >= 400) throw new Error('pipeline_config table missing — run supabase/migrations/20261125_pipeline_config.sql');
+      const row = Array.isArray(existing.body) ? existing.body[0] : null;
+      const w = row
+        ? await supabaseRequest('PATCH', `/rest/v1/pipeline_config?id=eq.${row.id}`, patch, { 'Prefer': 'return=minimal' })
+        : await supabaseRequest('POST', '/rest/v1/pipeline_config', patch, { 'Prefer': 'return=minimal' });
+      if (w.status >= 400) throw new Error(`save failed (HTTP ${w.status})`);
+      _pipelineConfigCache = { at: 0, value: null };
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ saved: true, ...(await getPipelineConfig({ fresh: true })) }));
+    } catch (e) {
+      console.error('[PUT /api/admin/pipeline-config]', e.message);
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: e.message }));
+    }
+    return;
+  }
+
   // ── GET /api/admin/sop-config — Loom URL for the public /sop page ─────────
   if (req.method === 'GET' && urlPath === '/api/admin/sop-config') {
     setCors(res);
@@ -9552,14 +10039,15 @@ const server = http.createServer(async (req, res) => {
       let brief        = body.brief || null;
       const repName    = (body.repName || body.rep_name || '').trim() || null; // B5 fix
       // TAM method chosen by the rep before Generate:
-      //   'apollo'   (DEFAULT) — Apollo's exact count for the ICP filters.
+      //   'research' (DEFAULT) — Market Research: industry-by-industry sizing
+      //              from public statistics (web search), Apollo filters per industry.
+      //   'apollo'   — Apollo's exact count for the ICP filters.
       //   'llm'      — AI-broadened Apollo, grounded in real counts.
       //   'llm_pure' — AI-only estimate, no Apollo probing (educated guess).
-      // 'llm'/'llm_pure' spawn the tam_estimate task; 'apollo' skips it. Stamped
+      // Every method but 'apollo' spawns the tam_estimate task. Stamped
       // on the brief so it survives extract's mergeBrief and is read by
       // checkAndSpawnStageTasks + handleTamEstimate.
-      const TAM_METHODS = ['llm', 'llm_pure', 'apollo'];
-      const tamMethod  = TAM_METHODS.includes(body.tam_method) ? body.tam_method : 'apollo';
+      const tamMethod  = TAM_METHODS.includes(body.tam_method) ? body.tam_method : 'research';
       // Ensure the chosen method persists even when the request carries no brief
       // (createJob stores brief as extracted_data — a null brief would drop the
       // method and silently default it downstream).
@@ -9781,8 +10269,12 @@ const server = http.createServer(async (req, res) => {
   }
 
   // ── POST /api/jobs/:id/rerun-tam — switch TAM method + recompute inline ──────
-  // Body: { tam_method: 'llm' | 'apollo' }. Persists the method on
-  // extracted_data.tam_method, clears stale TAM overrides, then:
+  // Body: { tam_method: 'research' | 'llm' | 'llm_pure' | 'apollo' }. Persists
+  // the method on extracted_data.tam_method, clears stale TAM overrides, then:
+  //   'research' → takes 1-3 min (web research), too long to hold the request:
+  //              resets the tam_estimate task to pending for the worker and
+  //              returns 202 { queued: true }. The previous output stays in
+  //              place until the new one lands; poll the job for the task status.
   //   'llm'    → runs handleTamEstimate inline (AI-broadened Apollo) and writes
   //              the result to the tam_estimate task (created if missing).
   //   'apollo' → skips the tam_estimate task (status 'skipped', output null) so
@@ -9793,7 +10285,7 @@ const server = http.createServer(async (req, res) => {
     const jobId = urlPath.split('/')[3];
     try {
       const body = await parseBody(req).catch(() => ({}));
-      const method = ['llm', 'llm_pure', 'apollo'].includes(body && body.tam_method) ? body.tam_method : 'llm';
+      const method = TAM_METHODS.includes(body && body.tam_method) ? body.tam_method : 'research';
       const job = await getJob(jobId);
       if (!job) { res.writeHead(404, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: 'Job not found' })); return; }
 
@@ -9829,6 +10321,18 @@ const server = http.createServer(async (req, res) => {
         console.log(`[rerun-tam] ${jobId} → apollo (skipped tam_estimate; lead_list total ${leadTotal})`);
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: true, tam_method: 'apollo', output: { tam_total: leadTotal, tam_source: 'apollo_api_live' } }));
+        return;
+      }
+
+      if (method === 'research') {
+        if (!tamTask) throw new Error('could not create the tam_estimate task');
+        await supabaseRequest('PATCH', `/rest/v1/tasks?id=eq.${tamTask.id}`,
+          { status: 'pending', error_message: null, attempts: 0, started_at: null, completed_at: null, updated_at: new Date().toISOString() },
+          { 'Prefer': 'return=minimal' });
+        console.log(`[rerun-tam] ${jobId} → research (queued tam_estimate ${tamTask.id})`);
+        res.writeHead(202, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, tam_method: 'research', queued: true, task_id: tamTask.id,
+          message: 'Market research queued — it takes 1-3 minutes. Poll the job; tasks.tam_estimate.status turns completed when done.' }));
         return;
       }
 
@@ -10660,7 +11164,10 @@ const server = http.createServer(async (req, res) => {
         try {
           console.log(`[rerun-apollo] Starting for job ${jobId}`);
           await writeProgress({ status: 'running', progress: 5, message: 'Starting Apollo search…' });
-          const result = await fetchLeadsFromApollo(icp, snapshot =>
+          // Same research-keyword widening as the pipeline run, from the latest research.
+          const { icp: searchIcp, info: researchFilters } =
+            researchLeadFilters(icp, await getJobTamResearch(jobId), job.extracted_data || {});
+          const result = await fetchLeadsFromApollo(searchIcp, snapshot =>
             writeProgress({ status: 'running', ...snapshot })
           );
           if (result && result.leads) {
@@ -10681,7 +11188,7 @@ const server = http.createServer(async (req, res) => {
             if (enrichmentCache.size) {
               console.log(`[rerun-apollo] Apollo enrichment cache: ${enrichmentCache.size} leads from prior jobs for ${job.prospect_email}`);
             }
-            const { leads: finalizedLeads, titleMix } = await finalizeLeadList(result.leads, icp, enrichmentCache,
+            const { leads: finalizedLeads, titleMix } = await finalizeLeadList(result.leads, searchIcp, enrichmentCache,
               snapshot => writeProgress({ status: 'running', ...snapshot }),
               result.finalPayload ? (result.finalPayload.person_titles || []) : undefined);
             console.log(`[rerun-apollo] Dedup: ${result.leads.length} → ${finalizedLeads.length} unique-company leads`);
@@ -10719,7 +11226,8 @@ const server = http.createServer(async (req, res) => {
                 lead_warning:         rerunWarning,
                 title_mix:            titleMix,
                 leadsTaskStatus:     'completed',
-                apollo_diagnostics:   { ...(result.diagnostics || {}), title_mix: titleMix },
+                research_filters:     researchFilters,
+                apollo_diagnostics:   { ...(result.diagnostics || {}), title_mix: titleMix, research_filters: researchFilters },
                 apollo_rerun:         {
                   status:     'completed',
                   progress:   100,

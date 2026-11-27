@@ -469,12 +469,13 @@
       <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin:4px 0 14px;flex-wrap:wrap;">
         <div>
           <div class="nj-label" style="margin-bottom:2px;">TAM Method</div>
-          <div id="nj-tam-method-hint" style="font-size:11px;color:#71717a;max-width:340px;line-height:1.4;">Uses Apollo’s exact count for the ICP filters — a real number (can undercount the true market). Switch to an AI method to broaden it.</div>
+          <div id="nj-tam-method-hint" style="font-size:11px;color:#71717a;max-width:340px;line-height:1.4;">Researches every industry the prospect can sell to (an umbrella like “wholesale distribution” is split into its sub-industries) and sizes each from public statistics, with Apollo filters per industry. Takes 1–3 min.</div>
         </div>
         <div class="nj-seg" role="group" aria-label="TAM method">
+          <button type="button" id="nj-tam-research" class="nj-seg-btn active" onclick="njSetTamMethod('research')">AI Research</button>
           <button type="button" id="nj-tam-llm" class="nj-seg-btn" onclick="njSetTamMethod('llm')">AI Grounded</button>
           <button type="button" id="nj-tam-llm_pure" class="nj-seg-btn" onclick="njSetTamMethod('llm_pure')">AI Estimate</button>
-          <button type="button" id="nj-tam-apollo" class="nj-seg-btn active" onclick="njSetTamMethod('apollo')">Apollo Exact</button>
+          <button type="button" id="nj-tam-apollo" class="nj-seg-btn" onclick="njSetTamMethod('apollo')">Apollo Exact</button>
         </div>
       </div>
 
@@ -1705,8 +1706,9 @@ function njBack() {
   if (_njPollTimer) { clearTimeout(_njPollTimer); _njPollTimer = null; }
 }
 
-// TAM method for the next job: 'apollo' (exact Apollo count, DEFAULT), 'llm'
-// (AI-broadened Apollo, grounded), or 'llm_pure' (AI-only estimate, no Apollo).
+// TAM method for the next job: 'research' (Market Research, DEFAULT), 'llm'
+// (AI-broadened Apollo, grounded), 'llm_pure' (AI-only estimate, no Apollo) or
+// 'apollo' (exact Apollo count).
 // Portal flow for the job being created. Defaults to v1 on every open so a V2
 // test never leaks into a rep's job by being left switched on.
 // Marks a job created under the V2 portal flow. V1 renders nothing, so the
@@ -1739,15 +1741,16 @@ function njSetPortalVersion(v) {
   });
 }
 
-var _njTamMethod = 'apollo';
-var _NJ_TAM_METHODS = ['llm', 'llm_pure', 'apollo'];
+var _njTamMethod = 'research';
+var _NJ_TAM_METHODS = ['research', 'llm', 'llm_pure', 'apollo'];
 var _NJ_TAM_HINTS = {
+  research: 'Researches every industry the prospect can sell to (an umbrella like “wholesale distribution” is split into its sub-industries) and sizes each from public statistics, with Apollo filters per industry. Takes 1–3 min.',
   llm:      'AI broadens the ICP into several real Apollo slices for a grounded market size.',
   llm_pure: 'AI estimates the market size from its own knowledge — no Apollo counts. A directional guess, shown as “Estimated”. (Apollo is still used for the 25 sample leads.)',
-  apollo:   'Uses Apollo’s exact count for the ICP filters — a real number (can undercount the true market). Switch to an AI method to broaden it.'
+  apollo:   'Uses Apollo’s exact count for the ICP filters — a real number (can undercount the true market). If it comes in under 30K, AI Research runs automatically.'
 };
 function njSetTamMethod(m) {
-  _njTamMethod = _NJ_TAM_METHODS.indexOf(m) >= 0 ? m : 'llm';
+  _njTamMethod = _NJ_TAM_METHODS.indexOf(m) >= 0 ? m : 'research';
   _NJ_TAM_METHODS.forEach(function(key) {
     var btn = document.getElementById('nj-tam-' + key);
     if (btn) btn.classList.toggle('active', _njTamMethod === key);

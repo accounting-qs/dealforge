@@ -227,6 +227,7 @@ h1{font-size:28px;font-weight:700;letter-spacing:-0.025em;color:#fff;margin:0 0 
     <button class="section-tab" data-section="apollo-corpus" onclick="switchSection('apollo-corpus', event)">Apollo Corpus</button>
     <button class="section-tab" data-section="sales-reps" onclick="switchSection('sales-reps', event)">Sales Reps</button>
     <button class="section-tab" data-section="integrations" onclick="switchSection('integrations', event)">Integrations</button>
+    <button class="section-tab" data-section="pipeline" onclick="switchSection('pipeline', event)">Pipeline</button>
     <button class="section-tab" data-section="sop" onclick="switchSection('sop', event)">SOP</button>
   </div>
 
@@ -534,6 +535,29 @@ h1{font-size:28px;font-weight:700;letter-spacing:-0.025em;color:#fff;margin:0 0 
     </div>
   </div>
 
+  <!-- ── Pipeline section (how pipeline steps run) ───────────────────────── -->
+  <div class="section" id="section-pipeline">
+    <div class="cb-card">
+      <div class="cb-head">
+        <div class="cb-head-title">
+          <strong>TAM research model</strong>
+          <span>The Claude model the AI Research TAM step uses to research and size the market</span>
+        </div>
+        <div id="pl-status-chip" style="font-size:11px;font-weight:600;color:#71717a;">—</div>
+      </div>
+      <div class="cb-body">
+        <p style="font-size:12px;color:#71717a;line-height:1.6;margin:0 0 14px;">
+          Applies to every AI Research run from the next one on, including reruns and Grokbot. Web search costs the same on both models; the difference is the tokens. Jobs already sized keep their numbers until you rerun their TAM.
+        </p>
+        <div id="pl-model-options" style="display:flex;flex-direction:column;gap:8px;"></div>
+        <div style="display:flex;align-items:center;gap:12px;margin-top:14px;">
+          <button class="cb-add-btn" id="pl-save-btn" onclick="plSaveConfig()">Save</button>
+          <span id="pl-status" style="font-size:11px;color:#71717a;"></span>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- ── SOP section (Loom walkthrough) ──────────────────────────────────── -->
   <div class="section" id="section-sop">
     <div class="cb-card">
@@ -597,6 +621,9 @@ function switchSection(name, event) {
   if (name === 'sop') {
     sopLoadConfig();
   }
+  if (name === 'pipeline') {
+    plLoadConfig();
+  }
 }
 
 // ── Integrations: Zoom ─────────────────────────────────────────────────────
@@ -636,6 +663,56 @@ async function zoomSaveConfig() {
     status.textContent = '';
     showToast('Zoom credentials saved');
     await zoomLoadConfig();
+  } catch (e) {
+    status.textContent = 'Save failed: ' + e.message;
+  } finally { btn.disabled = false; }
+}
+
+// ── Pipeline: TAM research model ────────────────────────────────────────────
+async function plLoadConfig() {
+  var status = document.getElementById('pl-status');
+  try {
+    var r = await fetch('/api/admin/pipeline-config', { cache: 'no-store' });
+    var c = await r.json();
+    if (!r.ok) throw new Error(c.error || ('HTTP ' + r.status));
+    var models = c.tam_research_models || {};
+    var box = document.getElementById('pl-model-options');
+    box.innerHTML = Object.keys(models).map(function (id) {
+      var m = models[id];
+      var on = id === c.tam_research_model;
+      return '<label style="display:flex;gap:10px;align-items:flex-start;cursor:pointer;padding:10px 12px;border-radius:8px;border:1px solid ' + (on ? 'rgba(52,180,51,0.5)' : 'rgba(255,255,255,0.08)') + ';background:rgba(255,255,255,0.02);">'
+        + '<input type="radio" name="pl-model" value="' + esc(id) + '"' + (on ? ' checked' : '') + ' style="margin-top:2px;accent-color:#34b433;">'
+        + '<span><strong style="font-size:13px;color:#e4e4e7;">' + esc(m.label) + '</strong>'
+        + (id === c.tam_research_model_default ? ' <span style="font-size:10px;color:#71717a;">default</span>' : '')
+        + '<br><span style="font-size:12px;color:#a1a1aa;">' + esc(m.note) + '</span></span></label>';
+    }).join('');
+    var chip = document.getElementById('pl-status-chip');
+    var cur = models[c.tam_research_model];
+    chip.textContent = '● ' + (cur ? cur.label : c.tam_research_model) + (c.stored ? '' : ' (default)');
+    chip.style.color = '#34b433';
+    status.textContent = c.stored ? '' : 'Using the default: no saved setting yet.';
+  } catch (e) {
+    status.textContent = 'Failed to load: ' + e.message;
+  }
+}
+
+async function plSaveConfig() {
+  var btn = document.getElementById('pl-save-btn');
+  var status = document.getElementById('pl-status');
+  var picked = document.querySelector('input[name="pl-model"]:checked');
+  if (!picked) { status.textContent = 'Pick a model first.'; return; }
+  btn.disabled = true; status.textContent = 'Saving…';
+  try {
+    var r = await fetch('/api/admin/pipeline-config', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tam_research_model: picked.value })
+    });
+    var c = await r.json().catch(function () { return {}; });
+    if (!r.ok) throw new Error(c.error || ('HTTP ' + r.status));
+    status.textContent = '';
+    showToast('TAM research model saved');
+    await plLoadConfig();
   } catch (e) {
     status.textContent = 'Save failed: ' + e.message;
   } finally { btn.disabled = false; }

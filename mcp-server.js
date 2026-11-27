@@ -508,11 +508,15 @@ function summariseJob(job, include) {
       recommended_outreach: ovr.recommended_outreach ?? (tamTask && tamTask.recommendedOutreach) ?? gen.recommendedOutreach ?? null,
       unique_companies:     gen.uniqueCompanies ?? null,
       lead_count:           leads ? leads.length : 0,
-      lead_warning:         gen.lead_warning || null
+      lead_warning:         gen.lead_warning || null,
+      // Market Research TAM: ready-now headline plus the bigger totals, so an
+      // agent never reads a small headline as "market too small" on its own.
+      tam_totals:           (tamTask && tamTask.research && tamTask.research.totals) || null,
+      tam_research_error:   (tamTask && tamTask.research_error) || null
     },
     override_count: Object.keys(ovr).filter(k => k !== '_updated_at').length,
     links: portalLinks(job.job_id),
-    available_include: ['brief', 'icp', 'overrides', 'leads', 'webinar', 'deck', 'roi', 'brand', 'research', 'apollo_diagnostics'],
+    available_include: ['brief', 'icp', 'overrides', 'leads', 'webinar', 'deck', 'roi', 'brand', 'research', 'tam_breakdown', 'apollo_diagnostics'],
     edit_hint: 'To change anything a rep can change, use get_editable_fields then edit_fields.'
   };
 
@@ -540,6 +544,8 @@ function summariseJob(job, include) {
   if (inc.has('roi'))       out.roi = (job.tasks && job.tasks.roi_model && job.tasks.roi_model.output) || null;
   if (inc.has('brand'))     out.brand = job.brand_data || null;
   if (inc.has('research'))  out.research = job.research_data || null;
+  // Industry-by-industry TAM with Apollo filters (tam_method 'research' only).
+  if (inc.has('tam_breakdown')) out.tam_breakdown = (tamTask && tamTask.research) || null;
   if (inc.has('apollo_diagnostics')) out.apollo_diagnostics = gen.apollo_diagnostics || null;
 
   return out;
@@ -638,8 +644,8 @@ const TOOLS = [
       required: ['job_id'],
       properties: {
         job_id: S.jobId,
-        include: { type: 'array', description: 'Extra sections to embed. deck = the nine composed webinar slides.',
-                   items: { type: 'string', enum: ['brief', 'icp', 'overrides', 'leads', 'webinar', 'deck', 'roi', 'brand', 'research', 'apollo_diagnostics'] } }
+        include: { type: 'array', description: 'Extra sections to embed. deck = the nine composed webinar slides. research = host research. tam_breakdown = the Market Research TAM: every industry with its count, unit, geography, readiness, sources and Apollo filters (industry tags, excludes, core and broad keywords, buyer titles).',
+                   items: { type: 'string', enum: ['brief', 'icp', 'overrides', 'leads', 'webinar', 'deck', 'roi', 'brand', 'research', 'tam_breakdown', 'apollo_diagnostics'] } }
       }
     },
     async run(args) {
@@ -836,8 +842,8 @@ const TOOLS = [
         website:      { type: 'string', description: 'Prospect website. Defaults to the email domain unless it is free-mail.' },
         linkedin_url: { type: 'string' },
         rep_name:     { type: 'string', description: 'Sales rep slug from list_sales_reps.' },
-        tam_method:   { type: 'string', enum: ['apollo', 'llm', 'llm_pure'], default: 'apollo',
-                        description: 'apollo = exact Apollo count (default). llm = AI grounded in real Apollo probes. llm_pure = AI estimate, no probing.' },
+        tam_method:   { type: 'string', enum: ['research', 'apollo', 'llm', 'llm_pure'], default: 'research',
+                        description: 'research = Market Research (default): sizes every industry the prospect can sell to, including the sub-industries of an umbrella like "wholesale distribution", from public statistics, with Apollo filters per industry (1-3 min). apollo = exact Apollo count. llm = AI grounded in real Apollo probes. llm_pure = AI estimate, no probing.' },
         transcript_id:     { type: 'string', description: 'Specific transcript to use, instead of letting extract search.' },
         transcript_source: { type: 'string', enum: ['fireflies', 'zoom'], default: 'fireflies' },
         portal_version:    { type: 'string', enum: ['v1', 'v2'], default: 'v1',
@@ -854,7 +860,7 @@ const TOOLS = [
         websiteUrl:        args.website,
         linkedin_url:      args.linkedin_url,
         repName:           args.rep_name,
-        tam_method:        args.tam_method || 'apollo',
+        tam_method:        args.tam_method || 'research',
         transcript_id:     args.transcript_id,
         transcript_source: args.transcript_source || 'fireflies',
         transcript_picked_by: 'rep',
@@ -1092,7 +1098,7 @@ const TOOLS = [
       '"changes" as { path: value }. Paths come from get_editable_fields, e.g. ' +
       '{"invite.a.title": "…", "webinar.title": "…", "override.tam_total": "1.2M", "deck.3.headline": "…", ' +
       '"brief.angle.pain": "…", "icp.apollo_titles": ["CFO"], "case_studies.invite": ["rec…"], ' +
-      '"job.portal_version": "v2", "job.rep": "ryan"}. The same rules as the rep\'s editors apply; anything ' +
+      '"job.portal_version": "v2", "job.rep": "ryan", "job.tam_notes": "Client says ~40K US plastics distributors; US + Canada only", "job.use_research_filters": false}. The same rules as the rep\'s editors apply; anything ' +
       'rejected comes back in "rejected" with the reason, and "before" holds previous override values for undo. ' +
       'Spends nothing and triggers no reruns — "next" says what to run if the change needs it (e.g. rerun_apollo ' +
       'after Apollo filters change). "" or null clears an override back to the AI value.',
@@ -1216,18 +1222,24 @@ const TOOLS = [
     title: 'Re-run TAM estimate',
     description:
       'Recompute total addressable market with a chosen method and clear any manual TAM overrides. ' +
+      'research = Market Research (default): web-researched, industry by industry, breaking umbrella industries ' +
+      'into sub-industries and adding adjacent ones; reads job.tam_notes (set with edit_fields) for the rep\'s own ' +
+      'figures. It is queued and takes 1-3 minutes: the call returns queued:true, then poll get_job until ' +
+      'tasks.tam_estimate is completed and read include:["tam_breakdown"]. The lead list search adds the research\'s ' +
+      'ready-now keywords (job.use_research_filters, on by default), but a TAM rerun does not refresh the lead list: ' +
+      'call rerun_apollo afterwards to use the new keywords (spends Apollo credits). ' +
       'apollo = exact Apollo count (no AI, no token spend). llm = AI planner grounded in real Apollo probes. ' +
-      'llm_pure = AI estimate with no probing. Runs inline and can take 10-20 seconds for the AI methods.',
+      'llm_pure = AI estimate with no probing. llm and llm_pure run inline (10-20 seconds).',
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     inputSchema: {
       type: 'object', required: ['job_id', 'confirm'],
-      properties: { job_id: S.jobId, tam_method: { type: 'string', enum: ['apollo', 'llm', 'llm_pure'], default: 'llm' }, confirm: S.confirm }
+      properties: { job_id: S.jobId, tam_method: { type: 'string', enum: ['research', 'apollo', 'llm', 'llm_pure'], default: 'research' }, confirm: S.confirm }
     },
     async run(args) {
       const id = jobId(args);
       needConfirm(args, 'This clears manual TAM overrides and, for the AI methods, spends Claude tokens.');
       return fromApi(await callApi('POST', `/api/jobs/${id}/rerun-tam`,
-        { tam_method: args.tam_method || 'llm' }, { timeoutMs: 60000 }));
+        { tam_method: args.tam_method || 'research' }, { timeoutMs: 60000 }));
     }
   },
   {
