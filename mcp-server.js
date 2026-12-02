@@ -846,8 +846,8 @@ const TOOLS = [
                         description: 'research = Market Research (default): sizes every industry the prospect can sell to, including the sub-industries of an umbrella like "wholesale distribution", from public statistics, with Apollo filters per industry (1-3 min). apollo = exact Apollo count. llm = AI grounded in real Apollo probes. llm_pure = AI estimate, no probing.' },
         transcript_id:     { type: 'string', description: 'Specific transcript to use, instead of letting extract search.' },
         transcript_source: { type: 'string', enum: ['fireflies', 'zoom'], default: 'fireflies' },
-        portal_version:    { type: 'string', enum: ['v1', 'v2'], default: 'v1',
-                             description: 'v2 = the nine-beat webinar deck and case-study surfaces (the version closers present). Can be switched later with edit_fields job.portal_version.' },
+        portal_version:    { type: 'string', enum: ['v1', 'v2'], default: 'v2',
+                             description: 'v2 (default) = the nine-beat webinar deck and case-study surfaces (the version closers present). v1 = the older portal. Can be switched later with edit_fields job.portal_version.' },
         brief: { type: 'object', additionalProperties: true, properties: BRIEF_SECTIONS,
                  description: 'Optional rep-confirmed brief. Supplied non-empty values beat extracted ones.' }
       }
@@ -864,7 +864,7 @@ const TOOLS = [
         transcript_id:     args.transcript_id,
         transcript_source: args.transcript_source || 'fireflies',
         transcript_picked_by: 'rep',
-        portal_version:    args.portal_version || 'v1',
+        portal_version:    args.portal_version || 'v2',
         brief:             args.brief || {}
       });
       if (!r.ok) return fromApi(r);

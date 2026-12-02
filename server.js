@@ -1800,7 +1800,7 @@ function composeWebinarSlides(job) {
 }
 
 // ── DB helpers — jobs & tasks ─────────────────────────────────────────────────
-async function createJob(email, websiteUrl, brief, repName = null, linkedinUrl = null, portalVersion = 'v1') {
+async function createJob(email, websiteUrl, brief, repName = null, linkedinUrl = null, portalVersion = 'v2') {
   // Website precedence: rep-entered → email domain (only if not free-mail).
   // Free-mail domains (gmail.com, yahoo.com, etc.) are explicitly excluded because
   // they tell us nothing about the prospect's company website.
@@ -1818,7 +1818,7 @@ async function createJob(email, websiteUrl, brief, repName = null, linkedinUrl =
     rep_name:              repName || null,      // B5 fix: persist rep at job creation
     // Pinned per job: reps stay on v1 while v2 is proved out, and an old job
     // keeps rendering the way it was generated.
-    portal_version:        portalVersion === 'v2' ? 'v2' : 'v1',
+    portal_version:        portalVersion === 'v1' ? 'v1' : 'v2',
     extracted_data:        brief || null,
     status:                'processing'
   }, { 'Prefer': 'return=representation' });
@@ -7154,7 +7154,8 @@ const TAM_RESEARCH_MODEL_DEFAULT = 'claude-sonnet-5-5';
 let _pipelineConfigCache = { at: 0, value: null };
 async function getPipelineConfig({ fresh = false } = {}) {
   if (!fresh && _pipelineConfigCache.value && Date.now() - _pipelineConfigCache.at < 60 * 1000) return _pipelineConfigCache.value;
-  const out = { tam_research_model: TAM_RESEARCH_MODEL_DEFAULT, updated_at: null, stored: false };
+  const out = { tam_research_model: TAM_RESEARCH_MODEL_DEFAULT, updated_at: null, stored: false,
+                auto_jobs: { ...AUTO_JOBS_DEFAULTS } };
   try {
     const r = await supabaseRequest('GET', '/rest/v1/pipeline_config?order=id.asc&limit=1');
     const row = r.status < 400 && Array.isArray(r.body) ? r.body[0] : null;
@@ -7162,11 +7163,336 @@ async function getPipelineConfig({ fresh = false } = {}) {
       out.stored = true;
       out.updated_at = row.updated_at || null;
       if (TAM_RESEARCH_MODELS[row.tam_research_model]) out.tam_research_model = row.tam_research_model;
+      // Auto-jobs columns (migration 20261130_auto_jobs.sql). Absent before the
+      // migration runs, which reads as "off".
+      if ('auto_jobs_enabled' in row) {
+        out.auto_jobs = {
+          enabled:        row.auto_jobs_enabled === true,
+          run_at:         AUTO_JOBS_TIME_RE.test(row.auto_jobs_run_at || '') ? row.auto_jobs_run_at : AUTO_JOBS_DEFAULTS.run_at,
+          calendar_ids:   Array.isArray(row.auto_jobs_calendar_ids) ? row.auto_jobs_calendar_ids : null,
+          skip_stage_ids: Array.isArray(row.auto_jobs_skip_stage_ids) ? row.auto_jobs_skip_stage_ids : null,
+          max_per_run:    Number.isInteger(row.auto_jobs_max_per_run) ? row.auto_jobs_max_per_run : AUTO_JOBS_DEFAULTS.max_per_run,
+          stored:         true
+        };
+      }
     }
   } catch (e) { console.warn('[pipeline_config] read failed, using defaults:', e.message); }
   _pipelineConfigCache = { at: Date.now(), value: out };
   return out;
 }
+
+// ── Daily auto-jobs from GHL first calls (specs/auto_jobs.md) ─────────────────
+// Every evening (New York time) look at the first calls held in the last few
+// days; create a Deal Forge job for each prospect who showed up, isn't
+// disqualified / lost / won in the Sales Pipeline, has no job yet, and whose
+// call transcript is found. The rep is notified to review before Call 2.
+// Nothing is ever sent to the prospect.
+const AUTO_JOBS_DEFAULTS = { enabled: false, run_at: '21:00', calendar_ids: null, skip_stage_ids: null, max_per_run: 15, stored: false };
+const AUTO_JOBS_TIME_RE = /^([01][0-9]|2[0-3]):[0-5][0-9]$/;
+const AUTO_JOBS_TZ_FALLBACK = 'America/New_York';
+const AUTO_JOBS_LOOKBACK_DAYS = 3;
+const AUTO_JOBS_TRANSCRIPT_WINDOW_MS = 3 * 60 * 60 * 1000;
+// Defaults resolved by name from GHL, so the Settings card works before anyone saves.
+const AUTO_JOBS_FIRST_CALL_NAME = /Business Growth Roadmap Call|Business Evaluation Call|Strategy Session: Your AI Acquisition System/i;
+const AUTO_JOBS_TEST_CALENDAR = /\btest\b|\bcopy for\b/i;
+const AUTO_JOBS_SALES_PIPELINE = /^1\.\s*Sales Pipeline$/i;
+const AUTO_JOBS_SKIP_STAGE_NAMES = ['disqualified', 'deal lost', 'deal won'];
+const AUTO_JOBS_IGNORED_STAGE = /^duplicates$/i;
+const AUTO_JOBS_FINAL = ['created', 'skipped', 'gave_up'];
+
+// GHL GET with retries on 429 / 5xx / network. 401/403 throw code 'ghl_auth'.
+async function ghlGet(path, version = '2021-07-28', tries = 3) {
+  if (!GHL_API_KEY || !GHL_LOCATION_ID) { const e = new Error('GHL_API_KEY / GHL_LOCATION_ID not set'); e.code = 'ghl_not_configured'; throw e; }
+  const label = path.split('?')[0].replace(/\/[A-Za-z0-9]{15,}/g, '/:id');
+  for (let i = 1; ; i++) {
+    let res;
+    try {
+      res = await fetch('https://services.leadconnectorhq.com' + path, {
+        headers: { 'Authorization': `Bearer ${GHL_API_KEY}`, 'Version': version, 'Accept': 'application/json' },
+        signal: AbortSignal.timeout(15000)
+      });
+    } catch (e) {
+      if (i >= tries) { const err = new Error(`GHL ${label}: ${e.message}`); err.code = 'ghl_network'; throw err; }
+      await new Promise(r => setTimeout(r, 1000 * i * i)); continue;
+    }
+    if (res.status === 401 || res.status === 403) { const e = new Error(`GHL ${res.status} on ${label}`); e.code = 'ghl_auth'; throw e; }
+    if ((res.status === 429 || res.status >= 500) && i < tries) { await new Promise(r => setTimeout(r, 1500 * i * i)); continue; }
+    if (!res.ok) { const e = new Error(`GHL ${res.status} on ${label}`); e.code = 'ghl_http'; e.status = res.status; throw e; }
+    return res.json();
+  }
+}
+
+// Calendars, Sales Pipeline stages and the location timezone (10-min cache).
+let _ghlAutoMetaCache = { at: 0, value: null };
+async function getGhlAutoJobsMeta({ fresh = false } = {}) {
+  if (!fresh && _ghlAutoMetaCache.value && Date.now() - _ghlAutoMetaCache.at < 10 * 60 * 1000) return _ghlAutoMetaCache.value;
+  const [cal, pipes, loc] = await Promise.all([
+    ghlGet(`/calendars/?locationId=${GHL_LOCATION_ID}`, '2021-04-15'),
+    ghlGet(`/opportunities/pipelines?locationId=${GHL_LOCATION_ID}`),
+    ghlGet(`/locations/${GHL_LOCATION_ID}`).catch(() => null)
+  ]);
+  const calendars = (cal.calendars || [])
+    .map(c => ({ id: c.id, name: String(c.name || '').trim(), active: c.isActive !== false }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const sales = (pipes.pipelines || []).find(p => AUTO_JOBS_SALES_PIPELINE.test(String(p.name || '').trim())) || null;
+  const stages = sales ? (sales.stages || []).map(st => ({ id: st.id, name: String(st.name || '').trim() })) : [];
+  const value = {
+    timezone: (loc && loc.location && loc.location.timezone) || AUTO_JOBS_TZ_FALLBACK,
+    calendars,
+    sales_pipeline: sales ? { id: sales.id, name: String(sales.name || '').trim() } : null,
+    stages,
+    default_calendar_ids: calendars.filter(c => c.active && AUTO_JOBS_FIRST_CALL_NAME.test(c.name) && !AUTO_JOBS_TEST_CALENDAR.test(c.name)).map(c => c.id),
+    default_skip_stage_ids: stages.filter(st => AUTO_JOBS_SKIP_STAGE_NAMES.includes(st.name.toLowerCase())).map(st => st.id),
+    ignored_stage_ids: stages.filter(st => AUTO_JOBS_IGNORED_STAGE.test(st.name)).map(st => st.id)
+  };
+  _ghlAutoMetaCache = { at: Date.now(), value };
+  return value;
+}
+
+// Local date ("YYYY-MM-DD") and time ("HH:MM") in a timezone.
+function tzParts(date, tz) {
+  const parts = {};
+  new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
+    .formatToParts(date).forEach(p => { parts[p.type] = p.value; });
+  return { date: `${parts.year}-${parts.month}-${parts.day}`, hm: `${parts.hour}:${parts.minute}` };
+}
+
+// Saved settings with the GHL-derived defaults filled in.
+async function getAutoJobsSettings() {
+  const cfg = await getPipelineConfig();
+  const meta = await getGhlAutoJobsMeta();
+  const a = cfg.auto_jobs;
+  return {
+    ...a,
+    calendar_ids:   a.calendar_ids   || meta.default_calendar_ids,
+    skip_stage_ids: a.skip_stage_ids || meta.default_skip_stage_ids,
+    meta
+  };
+}
+
+// The transcript of THIS meeting: prospect email/domain on the attendee list,
+// started within 3 hours of the appointment, same local day, with a transcript.
+function pickAutoJobTranscript(candidates, startMs, tz) {
+  const day = tzParts(new Date(startMs), tz).date;
+  const rank = c => ((c._source || 'fireflies') === 'fireflies' ? 10 : 0) + (c._match_kind === 'exact_email' ? 2 : 1);
+  const ok = (candidates || []).filter(c => {
+    if (!['exact_email', 'domain'].includes(c._match_kind)) return false;
+    if (c._source === 'zoom' && !(c._zoom && c._zoom.hasTranscript)) return false;
+    const ms = Date.parse(c.date || c.dateString || '');
+    return Number.isFinite(ms) && Math.abs(ms - startMs) <= AUTO_JOBS_TRANSCRIPT_WINDOW_MS && tzParts(new Date(ms), tz).date === day;
+  });
+  ok.sort((a, b) => rank(b) - rank(a) || (b.duration || 0) - (a.duration || 0));
+  return ok[0] || null;
+}
+
+// One appointment → a decision. dryRun stops before any write.
+async function decideAutoJob(ev, settings, ctx) {
+  const out = { first_call_at: ev.startTime || null, contact_id: ev.contactId || null, email: null, company: null,
+                rep_slug: null, job_id: null, transcript: null };
+  const done = (decision, reason, extra = {}) => ({ ...out, ...extra, decision, reason });
+  const status = String(ev.appointmentStatus || ev.appoinmentStatus || '').toLowerCase();
+  if (status !== 'showed') {
+    if (['noshow', 'cancelled', 'invalid'].includes(status)) return done('skipped', status === 'noshow' ? 'no_show' : status);
+    return done('held', 'not_marked_showed');       // still "confirmed": the rep may mark it later
+  }
+  if (!ev.contactId) return done('skipped', 'no_contact');
+
+  // Contact
+  const c = ((await ghlGet(`/contacts/${encodeURIComponent(ev.contactId)}`)) || {}).contact || {};
+  const email = String(c.email || '').trim().toLowerCase();
+  const name = [c.firstName, c.lastName].map(v => String(v || '').trim()).filter(Boolean).join(' ') || null;
+  out.company = String(c.companyName || '').trim() || null;
+  if (!email || !email.includes('@')) return done('skipped', 'no_email');
+  out.email = email;
+
+  // Gate 3: a job made after this call started (by hand or an earlier run)
+  const startMs = Date.parse(ev.startTime);
+  const jr = await supabaseRequest('GET',
+    `/rest/v1/jobs?prospect_email=eq.${encodeURIComponent(email)}&created_at=gte.${encodeURIComponent(new Date(startMs).toISOString())}&select=id&limit=1`);
+  const existing = jr.status < 400 && Array.isArray(jr.body) ? jr.body[0] : null;
+  if (existing) return done('skipped', 'already_has_job', { job_id: existing.id });
+
+  // Gate 4: Sales Pipeline stage / status (Duplicates opportunities ignored)
+  const meta = settings.meta;
+  const opps = (((await ghlGet(`/opportunities/search?location_id=${GHL_LOCATION_ID}&contact_id=${encodeURIComponent(ev.contactId)}`)) || {}).opportunities) || [];
+  const sales = opps.filter(o => meta.sales_pipeline && o.pipelineId === meta.sales_pipeline.id && !meta.ignored_stage_ids.includes(o.pipelineStageId));
+  const stageName = id => (meta.stages.find(st => st.id === id) || {}).name || id;
+  const byStage = sales.find(o => settings.skip_stage_ids.includes(o.pipelineStageId));
+  if (byStage) return done('skipped', `stage: ${stageName(byStage.pipelineStageId)}`);
+  const byStatus = sales.find(o => ['lost', 'abandoned', 'won'].includes(String(o.status || '').toLowerCase()));
+  if (byStatus) return done('skipped', `status: ${String(byStatus.status).toLowerCase()}`);
+
+  // Rep: the appointment's assignee, else the most recently updated Sales opportunity's owner
+  let repRow = await getRepByGhlUserId(ev.assignedUserId);
+  let ownerId = ev.assignedUserId || null;
+  if (!repRow) {
+    const top = [...sales].sort((a, b) => new Date(b.updatedAt || 0) - new Date(a.updatedAt || 0))[0];
+    const oppOwner = top && (top.assignedTo || null);
+    if (oppOwner) { ownerId = oppOwner; repRow = await getRepByGhlUserId(oppOwner); }
+  }
+  if (!repRow && ownerId && !ctx.dryRun) recordUnmappedOwner(ownerId, email, 'auto_jobs');
+  out.rep_slug = repRow ? repRow.slug : null;
+
+  // Gate 5: the transcript of this meeting
+  let cand;
+  try {
+    const contactInfo = { name, company: out.company };
+    const [ff, zm] = await Promise.all([findFirefliesTranscripts(email, contactInfo), findZoomRecordings(email, contactInfo)]);
+    (ff || []).forEach(t => { t._source = 'fireflies'; });
+    cand = pickAutoJobTranscript([...(ff || []), ...(zm || [])], startMs, meta.timezone);
+  } catch (e) {
+    return done('held', 'transcript_search_failed');
+  }
+  if (!cand) return done('held', 'no_transcript');
+  out.transcript = { id: cand.id, source: cand._source || 'fireflies', title: cand.title || null };
+
+  // Gate 6: per-run cap
+  if (ctx.capReached) return done('held', 'cap');
+  if (ctx.dryRun) return done('created', 'would_create');
+
+  // Create the job — the same path as POST /api/jobs with an empty brief; extract builds the brief.
+  const website = String(c.website || '').trim().replace(/^https?:\/\//i, '').split('/')[0].toLowerCase() || null;
+  const brief = {
+    tam_method: 'research',
+    prospect: { company: out.company, contact_name: name, website },
+    _source: {
+      source: out.transcript.source,
+      id: cand.id,
+      fireflies_transcript_id: out.transcript.source === 'fireflies' ? cand.id : null,
+      picked_by: 'auto_daily',
+      picked_at: new Date().toISOString()
+    },
+    _auto: { appointment_id: ev.id, calendar_id: ev.calendarId || null, calendar_name: ctx.calendarName || null,
+             first_call_at: ev.startTime, run_id: ctx.runId || null }
+  };
+  const job = await createJob(email, website, brief, out.rep_slug, null, 'v2');
+  await createTasks(job.id, ['extract', 'prospect_research', 'lead_list']);
+  const label = out.company || name || email;
+  const day = tzParts(new Date(startMs), meta.timezone).date;
+  await createNotification({
+    type: 'auto_job_ready',
+    title: `Deal Forge assets ready: ${label}`,
+    body: `Made automatically from the first call on ${day}. Review the brief, ICP and numbers before you send it.`,
+    jobId: job.id,
+    repId: out.rep_slug
+  });
+  console.log(`[auto-jobs] created job ${job.id} for ${email} (rep ${out.rep_slug || 'unassigned'})`);
+  return done('created', 'created', { job_id: job.id });
+}
+
+// Claim a run row. Scheduled runs are unique per local date, so a second
+// instance (deploy overlap) gets a conflict and backs off.
+async function startAutoJobRun(kind, runDate) {
+  const r = await supabaseRequest('POST', '/rest/v1/auto_job_runs',
+    { kind, run_date: kind === 'scheduled' ? runDate : null, status: 'running' },
+    { 'Prefer': 'return=representation' });
+  if (r.status === 409) return null;
+  if (r.status >= 400) throw new Error(`auto_job_runs insert failed (HTTP ${r.status}) — run supabase/migrations/20261130_auto_jobs.sql`);
+  return Array.isArray(r.body) ? r.body[0] : r.body;
+}
+async function finishAutoJobRun(runId, status, summary, error = null) {
+  await supabaseRequest('PATCH', `/rest/v1/auto_job_runs?id=eq.${runId}`,
+    { status, summary, error, finished_at: new Date().toISOString() }, { 'Prefer': 'return=minimal' });
+}
+
+let _autoJobsRunning = false;
+// kind: 'scheduled' | 'manual'. dryRun = Preview: no rows, no jobs, no notifications.
+async function runAutoJobs({ kind = 'manual', dryRun = false, runDate = null } = {}) {
+  if (!dryRun && _autoJobsRunning) return { ok: false, error: 'A run is already in progress.' };
+  const settings = await getAutoJobsSettings();
+  const now = Date.now();
+  const lookbackStart = now - AUTO_JOBS_LOOKBACK_DAYS * 86400000;
+  const lastChance = now - (AUTO_JOBS_LOOKBACK_DAYS - 1) * 86400000;   // older than this: no later daily run will see it
+  let run = null;
+  if (!dryRun) {
+    run = await startAutoJobRun(kind, runDate);
+    if (!run) return { ok: false, error: 'Today\'s run already happened.' };
+    _autoJobsRunning = true;
+  }
+  const summary = { created: 0, skipped: 0, held: 0, gave_up: 0, already_decided: 0, appointments: 0, calendars_failed: [] };
+  const rows = [];
+  try {
+    const calName = Object.fromEntries(settings.meta.calendars.map(c => [c.id, c.name]));
+    const byId = new Map();
+    for (const calId of settings.calendar_ids) {
+      try {
+        const r = await ghlGet(`/calendars/events?locationId=${GHL_LOCATION_ID}&calendarId=${encodeURIComponent(calId)}&startTime=${lookbackStart}&endTime=${now}`, '2021-04-15');
+        (r.events || []).forEach(e => { if (e && e.id && !e.deleted && Date.parse(e.startTime) <= now) byId.set(e.id, e); });
+      } catch (e) {
+        if (e.code === 'ghl_auth' || e.code === 'ghl_not_configured') throw e;
+        summary.calendars_failed.push(calName[calId] || calId);
+      }
+    }
+    const events = [...byId.values()].sort((a, b) => Date.parse(a.startTime) - Date.parse(b.startTime));
+    summary.appointments = events.length;
+
+    const prev = new Map();
+    if (events.length) {
+      const r = await supabaseRequest('GET',
+        `/rest/v1/auto_job_candidates?appointment_id=in.(${events.map(e => encodeURIComponent(e.id)).join(',')})&select=appointment_id,decision,attempts`);
+      if (r.status < 400 && Array.isArray(r.body)) r.body.forEach(x => prev.set(x.appointment_id, x));
+    }
+
+    let created = 0;
+    for (const ev of events) {
+      const before = prev.get(ev.id);
+      if (before && AUTO_JOBS_FINAL.includes(before.decision)) { summary.already_decided++; continue; }
+      let d;
+      try {
+        d = await decideAutoJob(ev, settings, { dryRun, capReached: created >= settings.max_per_run, runId: run && run.id, calendarName: calName[ev.calendarId] });
+      } catch (e) {
+        if (e.code === 'ghl_auth') throw e;
+        console.warn(`[auto-jobs] appointment ${ev.id}: ${e.message}`);
+        d = { first_call_at: ev.startTime, contact_id: ev.contactId || null, decision: 'held', reason: 'error: ' + String(e.message || e).slice(0, 120) };
+      }
+      // Held on the last run that will still see it → give up and tell the rep.
+      if (d.decision === 'held' && d.reason !== 'not_marked_showed' && d.reason !== 'cap' && Date.parse(ev.startTime) < lastChance) {
+        d = { ...d, decision: 'gave_up' };
+        if (!dryRun && d.rep_slug) {
+          await createNotification({ type: 'auto_job_failed', title: `No auto job for ${d.company || d.email || 'a first call'}`,
+            body: `Deal Forge could not make the job automatically (${String(d.reason).replace(/_/g, ' ')}). Create it from New Job.`, repId: d.rep_slug });
+        }
+      }
+      if (d.decision === 'created') created++;
+      summary[d.decision] = (summary[d.decision] || 0) + 1;
+      rows.push({ appointment_id: ev.id, calendar_name: calName[ev.calendarId] || null, first_call_at: ev.startTime,
+                  company: d.company || null, email_domain: d.email ? d.email.split('@')[1] : null, rep_slug: d.rep_slug || null,
+                  decision: d.decision, reason: d.reason, job_id: d.job_id || null,
+                  transcript_title: d.transcript ? d.transcript.title : null });
+      if (!dryRun) {
+        await supabaseRequest('POST', '/rest/v1/auto_job_candidates?on_conflict=appointment_id', {
+          appointment_id: ev.id, contact_id: d.contact_id || null, email: d.email || null, company: d.company || null,
+          calendar_id: ev.calendarId || null, calendar_name: calName[ev.calendarId] || null,
+          first_call_at: ev.startTime ? new Date(ev.startTime).toISOString() : null, rep_slug: d.rep_slug || null,
+          decision: d.decision, reason: d.reason, job_id: d.job_id || null, run_id: run.id,
+          attempts: (before ? before.attempts || 0 : 0) + 1, updated_at: new Date().toISOString()
+        }, { 'Prefer': 'resolution=merge-duplicates,return=minimal' });
+      }
+    }
+    if (!dryRun) await finishAutoJobRun(run.id, 'completed', summary);
+    console.log(`[auto-jobs] ${dryRun ? 'preview' : kind + ' run'} done: ${JSON.stringify(summary)}`);
+    return { ok: true, run_id: run ? run.id : null, dry_run: dryRun, summary, rows, timezone: settings.meta.timezone };
+  } catch (e) {
+    console.error(`[auto-jobs] run failed: ${e.message}`);
+    if (!dryRun) await finishAutoJobRun(run.id, 'failed', summary, (e.code ? e.code + ': ' : '') + e.message).catch(() => {});
+    return { ok: false, error: e.message, code: e.code || null, summary, rows };
+  } finally {
+    if (!dryRun) _autoJobsRunning = false;
+  }
+}
+
+// Every 5 minutes from the worker: run once a day after the run time (local).
+async function autoJobsTick() {
+  const cfg = await getPipelineConfig();
+  if (!cfg.auto_jobs.enabled) return;
+  const tz = (_ghlAutoMetaCache.value && _ghlAutoMetaCache.value.timezone) || AUTO_JOBS_TZ_FALLBACK;
+  const local = tzParts(new Date(), tz);
+  if (local.hm < cfg.auto_jobs.run_at) return;
+  const r = await supabaseRequest('GET', `/rest/v1/auto_job_runs?run_date=eq.${local.date}&select=id&limit=1`);
+  if (r.status >= 400 || (Array.isArray(r.body) && r.body.length)) return;
+  await runAutoJobs({ kind: 'scheduled', runDate: local.date });
+}
+
 const TAM_RESEARCH_TYPICAL_SECONDS = 240;
 const TAM_RESEARCH_MAX_CONTINUATIONS = 4;
 const TAM_RESEARCH_DEADLINE_MS = 7 * 60 * 1000;  // stays under the 10-min stuck-task reset
@@ -8387,6 +8713,8 @@ if (USE_SUPABASE && process.env.DISABLE_WORKER !== '1') {
   const _recoveryTimer  = setInterval(() => resetStuckTasks().catch(e => console.error('[recovery] Interval error:', e.message)), 2 * 60 * 1000);
   // Phase 2: 6-hour background Fireflies sync safety net
   const _calllibTimer   = setInterval(() => syncFirefliesToCallLibrary().catch(e => console.error('[CallLib] Cron error:', e.message)), 6 * 60 * 60 * 1000);
+  // Daily auto-jobs (specs/auto_jobs.md): checks every 5 min, runs once a day after the run time.
+  const _autoJobsTimer  = setInterval(() => autoJobsTick().catch(e => console.error('[auto-jobs] Tick error:', e.message)), 5 * 60 * 1000);
   // Version beacon: heartbeat now + every 60s, and shout if another build is live.
   workerHeartbeat().then(async () => {
     try {
@@ -8421,7 +8749,7 @@ if (USE_SUPABASE && process.env.DISABLE_WORKER !== '1') {
 
     workerStopping = true;
     clearInterval(_taskTimer); clearInterval(_recoveryTimer);
-    clearInterval(_calllibTimer); clearInterval(_heartbeatTimer);
+    clearInterval(_calllibTimer); clearInterval(_heartbeatTimer); clearInterval(_autoJobsTimer);
 
     // Remove our heartbeat first (bounded) so the dashboard clears immediately.
     try {
@@ -9184,6 +9512,85 @@ const server = http.createServer(async (req, res) => {
   }
 
   // ── PUT /api/admin/pipeline-config — save pipeline settings (singleton) ──────
+
+  // ── Daily auto-jobs admin (specs/auto_jobs.md) ─────────────────────────────
+  // GET: effective settings + GHL calendars/stages for the pickers + last runs.
+  // Returns prospect company / email domain and rep only — no emails or tokens.
+  if (req.method === 'GET' && urlPath === '/api/admin/auto-jobs') {
+    setCors(res);
+    try {
+      const cfg = await getPipelineConfig({ fresh: true });
+      let meta = null, metaError = null;
+      try { meta = await getGhlAutoJobsMeta({ fresh: /[?&]fresh=1\b/.test(req.url) }); }
+      catch (e) { metaError = e.message; }
+      const runsR = await supabaseRequest('GET', '/rest/v1/auto_job_runs?order=started_at.desc&limit=10');
+      const runs = runsR.status < 400 && Array.isArray(runsR.body) ? runsR.body : [];
+      let lastRows = [];
+      if (runs.length) {
+        const cr = await supabaseRequest('GET', `/rest/v1/auto_job_candidates?run_id=eq.${runs[0].id}&order=first_call_at.asc&limit=200`);
+        lastRows = (cr.status < 400 && Array.isArray(cr.body) ? cr.body : []).map(x => ({
+          appointment_id: x.appointment_id, calendar_name: x.calendar_name, first_call_at: x.first_call_at,
+          company: x.company, email_domain: x.email ? x.email.split('@')[1] : null, rep_slug: x.rep_slug,
+          decision: x.decision, reason: x.reason, job_id: x.job_id, attempts: x.attempts
+        }));
+      }
+      const a = cfg.auto_jobs;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        settings: {
+          enabled: a.enabled, run_at: a.run_at, max_per_run: a.max_per_run, stored: !!a.stored,
+          calendar_ids: a.calendar_ids || (meta ? meta.default_calendar_ids : []),
+          skip_stage_ids: a.skip_stage_ids || (meta ? meta.default_skip_stage_ids : []),
+          calendars_default: !a.calendar_ids, skip_stages_default: !a.skip_stage_ids,
+          lookback_days: AUTO_JOBS_LOOKBACK_DAYS
+        },
+        ghl: meta ? { timezone: meta.timezone, sales_pipeline: meta.sales_pipeline, stages: meta.stages,
+                      calendars: meta.calendars.filter(c => c.active),
+                      default_calendar_ids: meta.default_calendar_ids, default_skip_stage_ids: meta.default_skip_stage_ids } : null,
+        ghl_error: metaError,
+        running: _autoJobsRunning,
+        runs: runs.map(r => ({ id: r.id, kind: r.kind, run_date: r.run_date, status: r.status, started_at: r.started_at,
+                               finished_at: r.finished_at, summary: r.summary, error: r.error })),
+        runs_error: runsR.status >= 400 ? 'auto_job_runs table missing — apply supabase/migrations/20261130_auto_jobs.sql' : null,
+        last_run_rows: lastRows
+      }));
+    } catch (e) {
+      console.error('[GET /api/admin/auto-jobs]', e.message);
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: e.message }));
+    }
+    return;
+  }
+
+  // POST preview: what a run would do now. No rows, jobs or notifications.
+  if (req.method === 'POST' && urlPath === '/api/admin/auto-jobs/preview') {
+    setCors(res);
+    try {
+      const out = await runAutoJobs({ kind: 'manual', dryRun: true });
+      res.writeHead(out.ok ? 200 : 502, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(out));
+    } catch (e) {
+      console.error('[POST /api/admin/auto-jobs/preview]', e.message);
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: e.message }));
+    }
+    return;
+  }
+
+  // POST run: a real run now, in the background (creates jobs). Poll GET for the result.
+  if (req.method === 'POST' && urlPath === '/api/admin/auto-jobs/run') {
+    setCors(res);
+    if (_autoJobsRunning) {
+      res.writeHead(409, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'A run is already in progress.' }));
+      return;
+    }
+    res.writeHead(202, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, started: true }));
+    runAutoJobs({ kind: 'manual' }).catch(e => console.error('[auto-jobs] manual run error:', e.message));
+    return;
+  }
+
   if (req.method === 'PUT' && urlPath === '/api/admin/pipeline-config') {
     setCors(res);
     try {
@@ -9197,13 +9604,49 @@ const server = http.createServer(async (req, res) => {
         }
         patch.tam_research_model = body.tam_research_model;
       }
+      // Daily auto-jobs settings (specs/auto_jobs.md). null lists = built-in defaults.
+      if (body.auto_jobs !== undefined) {
+        const a = body.auto_jobs || {};
+        const bad = msg => { res.writeHead(400, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: msg })); };
+        const idList = v => v === null ? null
+          : (Array.isArray(v) && v.length <= 200 && v.every(x => typeof x === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(x)) ? [...new Set(v)] : undefined);
+        if (a.enabled !== undefined) {
+          if (typeof a.enabled !== 'boolean') return bad('auto_jobs.enabled must be true or false');
+          patch.auto_jobs_enabled = a.enabled;
+        }
+        if (a.run_at !== undefined) {
+          if (!AUTO_JOBS_TIME_RE.test(String(a.run_at))) return bad('auto_jobs.run_at must be HH:MM (24-hour)');
+          patch.auto_jobs_run_at = a.run_at;
+        }
+        if (a.max_per_run !== undefined) {
+          const n = Number(a.max_per_run);
+          if (!Number.isInteger(n) || n < 1 || n > 100) return bad('auto_jobs.max_per_run must be a whole number from 1 to 100');
+          patch.auto_jobs_max_per_run = n;
+        }
+        if (a.calendar_ids !== undefined) {
+          const v = idList(a.calendar_ids);
+          if (v === undefined) return bad('auto_jobs.calendar_ids must be a list of GHL calendar ids, or null for the defaults');
+          if (v && !v.length) return bad('Pick at least one first-call calendar');
+          patch.auto_jobs_calendar_ids = v;
+        }
+        if (a.skip_stage_ids !== undefined) {
+          const v = idList(a.skip_stage_ids);
+          if (v === undefined) return bad('auto_jobs.skip_stage_ids must be a list of GHL stage ids, or null for the defaults');
+          patch.auto_jobs_skip_stage_ids = v;
+        }
+      }
       const existing = await supabaseRequest('GET', '/rest/v1/pipeline_config?order=id.asc&limit=1');
       if (existing.status >= 400) throw new Error('pipeline_config table missing — run supabase/migrations/20261125_pipeline_config.sql');
       const row = Array.isArray(existing.body) ? existing.body[0] : null;
       const w = row
         ? await supabaseRequest('PATCH', `/rest/v1/pipeline_config?id=eq.${row.id}`, patch, { 'Prefer': 'return=minimal' })
         : await supabaseRequest('POST', '/rest/v1/pipeline_config', patch, { 'Prefer': 'return=minimal' });
-      if (w.status >= 400) throw new Error(`save failed (HTTP ${w.status})`);
+      if (w.status >= 400) {
+        const autoCols = Object.keys(patch).some(k => k.startsWith('auto_jobs_'));
+        throw new Error(autoCols && /auto_jobs/.test(JSON.stringify(w.body || ''))
+          ? 'Auto-jobs settings need supabase/migrations/20261130_auto_jobs.sql applied'
+          : `save failed (HTTP ${w.status})`);
+      }
       _pipelineConfigCache = { at: 0, value: null };
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ saved: true, ...(await getPipelineConfig({ fresh: true })) }));
@@ -10075,8 +10518,8 @@ const server = http.createServer(async (req, res) => {
         };
       }
 
-      // v1 unless explicitly asked for — reps keep the current flow by default.
-      const portalVersion = body.portal_version === 'v2' ? 'v2' : 'v1';
+      // v2 unless v1 is asked for — v2 is what reps use (default since 2026-11-27).
+      const portalVersion = body.portal_version === 'v1' ? 'v1' : 'v2';
       const job = await createJob(email, websiteUrl || null, brief, repName, linkedinUrl, portalVersion);
       // Spawn the full pipeline immediately:
       // - extract + prospect_research run now (re-extract with fresh transcript + LinkedIn)
@@ -10112,6 +10555,7 @@ const server = http.createServer(async (req, res) => {
         prospect_name:   j.prospect_name,
         assigned_rep:    j.rep_name || null,
         portal_version:  j.portal_version || 'v1',
+        auto:            !!(j.extracted_data && j.extracted_data._auto),   // made by the daily auto-jobs run
         portal_url:      `/${j.id}/how-it-works`,
         created_at:      j.created_at,
         updated_at:      j.updated_at

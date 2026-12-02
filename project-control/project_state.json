@@ -2,7 +2,7 @@
   "project_name": "Deal Forge",
   "description": "AI pipeline that generates 7 custom prospect assets after Call 1 to increase Call 2 show rates for Quantum Scaling reps",
   "business_entity": "quantum_scaling",
-  "last_updated": "2026-11-27",
+  "last_updated": "2026-11-30",
   "current_state": {
     "phase_name": "Phase 2 - Build & Test",
     "status": "V2 feature-complete and reviewed twice by Gary. Rep controls which case studies appear, which one the tab opens on, and can override the ROI quality floor deliberately. Deck generates 8/9 prospect-specific beats with a missing Proof beat hidden from prospects. All 7 Grok fixes done. Static handler hardened."
@@ -91,6 +91,10 @@
     }
   ],
   "recent_milestones": [
+    {
+      "date": "2026-11-30",
+      "description": "Daily auto-jobs from GHL first calls (spec specs/auto_jobs.md, signed off by Gergo). Worker checks every 5 min; once a day after the run time (21:00 New York by default) it reads first calls from the last 3 days on the first-call calendars, skips no-shows/cancellations, prospects that already have a job, and Sales Pipeline Disqualified/Deal Lost/Deal Won (or lost/abandoned/won status; Duplicates opps ignored), matches the transcript of that meeting (email/domain match, within 3h), creates a v2 / AI Research job and notifies the rep. Settings → Pipeline card: on/off (ships off), run time, calendars, skip stages, cap, Preview, Run now, last runs. Dashboard AUTO badge. Migration 20261130_auto_jobs.sql. Tested in-process plus a read-only live preview against real GHL/Fireflies. Not yet deployed. Also: v2 is the default portal version for new jobs."
+    },
     {
       "date": "2026-11-27",
       "description": "Research filters extend the lead-list search (spec tam_research §13, signed off by Gergo: automatic, ready-now only). lead_list now waits for tam_estimate and ORs the ready-now industries' core + broad keywords into its Apollo keyword filter (only when a keyword filter exists; capped at 40; search-only, chips unchanged; titles not added). Same in rerun-apollo; recorded as research_filters in lead_list output. Rep panel shows what was added, with a toggle (job.use_research_filters in the Field API / Grokbot). A research-method tam_estimate no longer holds the one-at-a-time Apollo lane. Tested in-process; not yet deployed."
@@ -382,6 +386,16 @@
       "date": "2026-11-27",
       "decision": "TAM research keywords feed the lead-list search automatically, ready-now industries only",
       "reasoning": "The point of the research is to find the filters the call's single umbrella keyword misses, so the 25 leads and Apollo's total cover the whole market the prospect serves today. Inferred / to-confirm industries stay suggestions. Titles are left out because the lead list balances its leads across searched titles and runs one Apollo search per title."
+    },
+    {
+      "date": "2026-11-27",
+      "decision": "v2 is the default portal version for new jobs (New Job modal, POST /api/jobs, Grokbot create_job)",
+      "reasoning": "55 of the last 58 jobs were v2; Ryan and Edwin use v2 only. v1 stays selectable."
+    },
+    {
+      "date": "2026-11-30",
+      "decision": "Auto-create Deal Forge jobs daily from GHL first calls that showed and are not disqualified",
+      "reasoning": "Gergo: no need to know about Call 2 — a showed first call whose Sales Pipeline opportunity isn't disqualified is enough. Appointment status decides whether the call happened (opportunity stages lag); the transcript must be of that meeting. Rep reviews before sending; nothing goes to the prospect automatically."
     }
   ],
   "completed_phases": [],

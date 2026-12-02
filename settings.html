@@ -556,6 +556,48 @@ h1{font-size:28px;font-weight:700;letter-spacing:-0.025em;color:#fff;margin:0 0 
         </div>
       </div>
     </div>
+
+    <div class="cb-card" id="aj-card">
+      <div class="cb-head">
+        <div class="cb-head-title">
+          <strong>Daily auto-jobs</strong>
+          <span>Make a Deal Forge job after each first call, so the assets are ready before Call 2</span>
+        </div>
+        <div id="aj-status-chip" style="font-size:11px;font-weight:600;color:#71717a;">—</div>
+      </div>
+      <div class="cb-body">
+        <p style="font-size:12px;color:#71717a;line-height:1.6;margin:0 0 14px;">
+          Once a day it looks at the first calls from the last 3 days in GoHighLevel. It makes a job for each prospect who showed up, isn't in a skip stage of the Sales Pipeline, has no job yet, and whose call transcript is in Fireflies or Zoom. The rep gets a notification to review the job before Call 2. Nothing is sent to the prospect.
+        </p>
+        <div id="aj-error" style="display:none;font-size:12px;color:#fbbf24;background:rgba(245,158,11,0.08);border:1px solid rgba(245,158,11,0.25);border-radius:8px;padding:8px 10px;margin-bottom:12px;"></div>
+        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:18px;margin-bottom:16px;font-size:13px;color:#d4d4d8;">
+          <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer;"><input type="checkbox" id="aj-enabled"> On</label>
+          <label style="display:inline-flex;align-items:center;gap:8px;">Run at <input type="time" id="aj-run-at" step="60" class="cb-add-input" style="flex:none;width:110px;padding:7px 10px;"> <span id="aj-tz" style="color:#71717a;font-size:12px;"></span></label>
+          <label style="display:inline-flex;align-items:center;gap:8px;">Max jobs per run <input type="number" id="aj-max" min="1" max="100" class="cb-add-input" style="flex:none;width:80px;padding:7px 10px;"></label>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px;">
+          <div>
+            <div style="font-size:11px;font-weight:600;letter-spacing:0.06em;text-transform:uppercase;color:#71717a;margin-bottom:6px;">First-call calendars <span id="aj-cal-count" style="text-transform:none;letter-spacing:0;font-weight:500;"></span></div>
+            <input id="aj-cal-filter" class="cb-add-input" placeholder="Filter calendars" oninput="ajFilterCalendars()" style="width:100%;box-sizing:border-box;padding:7px 10px;margin-bottom:6px;">
+            <div id="aj-calendars" style="max-height:260px;overflow:auto;border:1px solid rgba(255,255,255,0.07);border-radius:8px;padding:6px 8px;font-size:12px;color:#d4d4d8;"></div>
+            <button type="button" onclick="ajResetCalendars()" style="margin-top:6px;background:none;border:none;color:#a78bfa;font-size:11px;cursor:pointer;padding:0;">Reset to the default first-call calendars</button>
+          </div>
+          <div>
+            <div style="font-size:11px;font-weight:600;letter-spacing:0.06em;text-transform:uppercase;color:#71717a;margin-bottom:6px;">Skip prospects in these Sales Pipeline stages</div>
+            <div id="aj-stages" style="max-height:300px;overflow:auto;border:1px solid rgba(255,255,255,0.07);border-radius:8px;padding:6px 8px;font-size:12px;color:#d4d4d8;"></div>
+            <div style="font-size:11px;color:#71717a;margin-top:6px;line-height:1.5;">Opportunities that are lost, abandoned or won are always skipped. The Duplicates stage is ignored.</div>
+          </div>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-top:16px;">
+          <button class="cb-add-btn" id="aj-save-btn" onclick="ajSave()">Save</button>
+          <button class="cb-add-btn" id="aj-preview-btn" onclick="ajPreview()" style="background:rgba(255,255,255,0.04);border-color:rgba(255,255,255,0.12);color:#e4e4e7;">Preview</button>
+          <button class="cb-add-btn" id="aj-run-btn" onclick="ajRunNow()" style="background:rgba(255,255,255,0.04);border-color:rgba(255,255,255,0.12);color:#e4e4e7;">Run now</button>
+          <span id="aj-status" style="font-size:11px;color:#71717a;"></span>
+        </div>
+        <div id="aj-preview" style="margin-top:14px;"></div>
+        <div id="aj-runs" style="margin-top:18px;"></div>
+      </div>
+    </div>
   </div>
 
   <!-- ── SOP section (Loom walkthrough) ──────────────────────────────────── -->
@@ -623,6 +665,7 @@ function switchSection(name, event) {
   }
   if (name === 'pipeline') {
     plLoadConfig();
+    ajLoad();
   }
 }
 
@@ -716,6 +759,176 @@ async function plSaveConfig() {
   } catch (e) {
     status.textContent = 'Save failed: ' + e.message;
   } finally { btn.disabled = false; }
+}
+
+
+// ── Pipeline: daily auto-jobs (specs/auto_jobs.md) ─────────────────────────
+var _aj = { data: null, cal: {}, stage: {} };
+var AJ_REASONS = {
+  created: 'Job created', would_create: 'Would create a job', no_show: 'No-show', cancelled: 'Cancelled',
+  invalid: 'Invalid appointment', not_marked_showed: 'Not marked as showed yet', no_contact: 'No GHL contact',
+  no_email: 'No email in GHL', already_has_job: 'Already has a job', no_transcript: 'No transcript of this call yet',
+  transcript_search_failed: 'Transcript search failed', cap: 'Over the per-run limit'
+};
+function ajReason(r) {
+  r = String(r || '');
+  if (AJ_REASONS[r]) return AJ_REASONS[r];
+  if (r.indexOf('stage: ') === 0) return 'Sales Pipeline: ' + r.slice(7);
+  if (r.indexOf('status: ') === 0) return 'Opportunity ' + r.slice(8);
+  if (r.indexOf('error: ') === 0) return 'Error: ' + r.slice(7);
+  return r;
+}
+var AJ_COLORS = { created: '#4ade80', skipped: '#a1a1aa', held: '#fbbf24', gave_up: '#f87171' };
+function ajWhen(iso) {
+  if (!iso) return '';
+  try { return new Date(iso).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }); } catch (_) { return iso; }
+}
+function ajRowsTable(rows, title) {
+  if (!rows || !rows.length) return '<div style="font-size:12px;color:#71717a;">' + esc(title) + ': no first calls in the window.</div>';
+  var h = ['<div style="font-size:11px;font-weight:600;letter-spacing:0.06em;text-transform:uppercase;color:#71717a;margin-bottom:6px;">' + esc(title) + '</div>',
+    '<div style="overflow-x:auto;"><table style="width:100%;border-collapse:collapse;font-size:12px;color:#d4d4d8;">',
+    '<tr style="color:#71717a;text-align:left;"><th style="padding:4px 8px;">First call</th><th style="padding:4px 8px;">Prospect</th><th style="padding:4px 8px;">Rep</th><th style="padding:4px 8px;">Result</th></tr>'];
+  rows.forEach(function (r) {
+    var who = r.company || r.email_domain || '—';
+    var res = '<span style="color:' + (AJ_COLORS[r.decision] || '#d4d4d8') + ';">' + esc(ajReason(r.reason)) + '</span>';
+    if (r.job_id) res += ' · <a href="/' + encodeURIComponent(r.job_id) + '/how-it-works?edit=true" target="_blank" rel="noopener" style="color:#a78bfa;">open</a>';
+    if (r.transcript_title && !r.job_id) res += '<div style="color:#71717a;font-size:11px;">' + esc(r.transcript_title) + '</div>';
+    h.push('<tr style="border-top:1px solid rgba(255,255,255,0.05);"><td style="padding:5px 8px;white-space:nowrap;">' + esc(ajWhen(r.first_call_at)) + '<div style="color:#71717a;font-size:11px;">' + esc(r.calendar_name || '') + '</div></td><td style="padding:5px 8px;">' + esc(who) + '</td><td style="padding:5px 8px;">' + esc(r.rep_slug || (r.decision === 'skipped' ? '—' : 'unassigned')) + '</td><td style="padding:5px 8px;">' + res + '</td></tr>');
+  });
+  h.push('</table></div>');
+  return h.join('');
+}
+function ajSummary(s, preview) {
+  if (!s) return '';
+  var parts = [];
+  if (s.created) parts.push(s.created + (preview ? ' would be created' : ' created'));
+  if (s.held) parts.push(s.held + ' waiting');
+  if (s.gave_up) parts.push(s.gave_up + ' given up');
+  if (s.skipped) parts.push(s.skipped + ' skipped');
+  if (s.already_decided) parts.push(s.already_decided + ' done earlier');
+  if (s.calendars_failed && s.calendars_failed.length) parts.push(s.calendars_failed.length + ' calendar(s) failed');
+  return parts.join(' · ') || 'no first calls';
+}
+async function ajLoad(fresh) {
+  try {
+    var r = await fetch('/api/admin/auto-jobs' + (fresh ? '?fresh=1' : ''));
+    var d = await r.json();
+    if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    _aj.data = d;
+    _aj.cal = {}; (d.settings.calendar_ids || []).forEach(function (id) { _aj.cal[id] = true; });
+    _aj.stage = {}; (d.settings.skip_stage_ids || []).forEach(function (id) { _aj.stage[id] = true; });
+    ajRender();
+  } catch (e) {
+    var el = document.getElementById('aj-error');
+    el.style.display = ''; el.textContent = 'Could not load auto-jobs settings: ' + e.message;
+  }
+}
+function ajRender() {
+  var d = _aj.data, st = d.settings;
+  var err = [];
+  if (d.ghl_error) err.push('GoHighLevel: ' + d.ghl_error);
+  if (d.runs_error) err.push(d.runs_error);
+  var errEl = document.getElementById('aj-error');
+  errEl.style.display = err.length ? '' : 'none'; errEl.textContent = err.join(' · ');
+  document.getElementById('aj-enabled').checked = !!st.enabled;
+  document.getElementById('aj-run-at').value = st.run_at || '21:00';
+  document.getElementById('aj-max').value = st.max_per_run || 15;
+  document.getElementById('aj-tz').textContent = d.ghl ? d.ghl.timezone.replace('America/New_York', 'New York time') : '';
+  var chip = document.getElementById('aj-status-chip');
+  chip.textContent = st.enabled ? '● On · daily at ' + st.run_at : '○ Off';
+  chip.style.color = st.enabled ? '#4ade80' : '#71717a';
+  var cals = (d.ghl && d.ghl.calendars) || [];
+  var sorted = cals.slice().sort(function (a, b) { return (_aj.cal[b.id] ? 1 : 0) - (_aj.cal[a.id] ? 1 : 0) || a.name.localeCompare(b.name); });
+  document.getElementById('aj-calendars').innerHTML = sorted.map(function (c) {
+    return '<label data-name="' + esc(c.name.toLowerCase()) + '" style="display:flex;gap:8px;align-items:center;padding:3px 0;cursor:pointer;"><input type="checkbox" value="' + esc(c.id) + '"' + (_aj.cal[c.id] ? ' checked' : '') + ' onchange="_aj.cal[this.value]=this.checked;ajCount()"> ' + esc(c.name) + '</label>';
+  }).join('') || '<div style="color:#71717a;">No calendars loaded.</div>';
+  var stages = (d.ghl && d.ghl.stages) || [];
+  document.getElementById('aj-stages').innerHTML = stages.filter(function (s) { return !/^duplicates$/i.test(s.name); }).map(function (s) {
+    return '<label style="display:flex;gap:8px;align-items:center;padding:3px 0;cursor:pointer;"><input type="checkbox" value="' + esc(s.id) + '"' + (_aj.stage[s.id] ? ' checked' : '') + ' onchange="_aj.stage[this.value]=this.checked"> ' + esc(s.name) + '</label>';
+  }).join('') || '<div style="color:#71717a;">Sales Pipeline not found.</div>';
+  ajCount(); ajFilterCalendars(); ajRenderRuns();
+}
+function ajCount() {
+  var n = Object.keys(_aj.cal).filter(function (k) { return _aj.cal[k]; }).length;
+  document.getElementById('aj-cal-count').textContent = '(' + n + ' selected)';
+}
+function ajFilterCalendars() {
+  var q = (document.getElementById('aj-cal-filter').value || '').trim().toLowerCase();
+  document.querySelectorAll('#aj-calendars label').forEach(function (l) { l.style.display = !q || l.getAttribute('data-name').indexOf(q) >= 0 ? '' : 'none'; });
+}
+function ajResetCalendars() {
+  var d = _aj.data; if (!d || !d.ghl) return;
+  _aj.cal = {}; d.ghl.default_calendar_ids.forEach(function (id) { _aj.cal[id] = true; });
+  ajRender();
+}
+function ajRenderRuns() {
+  var d = _aj.data, h = [];
+  if (d.running) h.push('<div style="font-size:12px;color:#94a3b8;margin-bottom:8px;">A run is in progress…</div>');
+  if (d.runs && d.runs.length) {
+    h.push('<div style="font-size:11px;font-weight:600;letter-spacing:0.06em;text-transform:uppercase;color:#71717a;margin-bottom:6px;">Last runs</div>');
+    d.runs.slice(0, 5).forEach(function (r) {
+      h.push('<div style="font-size:12px;color:#d4d4d8;padding:3px 0;">' + esc(ajWhen(r.started_at)) + ' · ' + (r.kind === 'manual' ? 'Run now' : 'Scheduled') + ' · '
+        + (r.status === 'failed' ? '<span style="color:#f87171;">Failed: ' + esc(r.error || '') + '</span>' : r.status === 'running' ? 'running…' : esc(ajSummary(r.summary))) + '</div>');
+    });
+    h.push('<div style="margin-top:12px;">' + ajRowsTable(d.last_run_rows, 'Last run') + '</div>');
+  } else {
+    h.push('<div style="font-size:12px;color:#71717a;">No runs yet.</div>');
+  }
+  document.getElementById('aj-runs').innerHTML = h.join('');
+}
+async function ajSave() {
+  var btn = document.getElementById('aj-save-btn'), status = document.getElementById('aj-status');
+  var d = _aj.data || { ghl: null };
+  var calIds = Object.keys(_aj.cal).filter(function (k) { return _aj.cal[k]; });
+  var stageIds = Object.keys(_aj.stage).filter(function (k) { return _aj.stage[k]; });
+  var sameAs = function (a, b) { return a.length === b.length && a.every(function (x) { return b.indexOf(x) >= 0; }); };
+  var body = { auto_jobs: {
+    enabled: document.getElementById('aj-enabled').checked,
+    run_at: document.getElementById('aj-run-at').value,
+    max_per_run: Number(document.getElementById('aj-max').value),
+    // Unchanged from the defaults → keep following the defaults (null).
+    calendar_ids: d.ghl && sameAs(calIds, d.ghl.default_calendar_ids) ? null : calIds,
+    skip_stage_ids: d.ghl && sameAs(stageIds, d.ghl.default_skip_stage_ids) ? null : stageIds
+  } };
+  btn.disabled = true; status.textContent = 'Saving…';
+  try {
+    var r = await fetch('/api/admin/pipeline-config', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    var c = await r.json().catch(function () { return {}; });
+    if (!r.ok) throw new Error(c.error || ('HTTP ' + r.status));
+    status.textContent = '';
+    showToast('Auto-jobs settings saved');
+    await ajLoad();
+  } catch (e) { status.textContent = 'Save failed: ' + e.message; }
+  finally { btn.disabled = false; }
+}
+async function ajPreview() {
+  var btn = document.getElementById('aj-preview-btn'), status = document.getElementById('aj-status'), box = document.getElementById('aj-preview');
+  btn.disabled = true; status.textContent = 'Checking GoHighLevel and transcripts… (up to a minute)';
+  try {
+    var r = await fetch('/api/admin/auto-jobs/preview', { method: 'POST' });
+    var d = await r.json().catch(function () { return {}; });
+    if (!d.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    status.textContent = '';
+    box.innerHTML = '<div style="font-size:12px;color:#a1a1aa;margin-bottom:8px;">Preview (saved settings, nothing created): ' + esc(ajSummary(d.summary, true)) + '</div>' + ajRowsTable(d.rows, 'Preview');
+  } catch (e) { status.textContent = 'Preview failed: ' + e.message; }
+  finally { btn.disabled = false; }
+}
+async function ajRunNow() {
+  if (!confirm('Run now? This creates real jobs for the prospects that qualify, and notifies their reps.')) return;
+  var status = document.getElementById('aj-status');
+  try {
+    var r = await fetch('/api/admin/auto-jobs/run', { method: 'POST' });
+    var d = await r.json().catch(function () { return {}; });
+    if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    status.textContent = 'Running… the result appears under Last runs.';
+    var tries = 0;
+    var poll = async function () {
+      tries++;
+      await ajLoad();
+      if ((_aj.data && _aj.data.running) && tries < 60) setTimeout(poll, 5000); else status.textContent = '';
+    };
+    setTimeout(poll, 3000);
+  } catch (e) { status.textContent = 'Run failed: ' + e.message; }
 }
 
 // ── SOP: Loom walkthrough ───────────────────────────────────────────────────
