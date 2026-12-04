@@ -204,6 +204,28 @@ h1{font-size:28px;font-weight:700;letter-spacing:-0.025em;color:#fff;margin:0 0 
 .cb-block-label{font-size:11px;font-weight:600;letter-spacing:0.07em;text-transform:uppercase;color:#9aa0a6}
 .cb-block-textarea{width:100%;min-height:280px;background:rgba(0,0,0,0.3);border:1px solid rgba(255,255,255,0.08);border-radius:10px;padding:14px 16px;font-size:13px;color:#d4d4d8;line-height:1.6;font-family:'Fira Code','SF Mono',monospace;resize:vertical;outline:none;transition:border-color 200ms}
 .cb-block-textarea:focus{border-color:rgba(139,92,246,0.4)}
+/* Daily auto-jobs: grouped calendar picker */
+.aj-list{max-height:360px;overflow:auto;border:1px solid rgba(255,255,255,0.07);border-radius:8px;font-size:12px;color:#d4d4d8;background:#0d0d12}
+.aj-grp+.aj-grp{border-top:1px solid rgba(255,255,255,0.06)}
+.aj-grp.hide{display:none}
+.aj-grp-head{display:flex;align-items:center;gap:8px;padding:8px 10px;position:sticky;top:0;z-index:1;background:#121218;cursor:pointer;user-select:none}
+.aj-grp-head:hover{background:#17171f}
+.aj-caret{width:10px;flex:none;color:#71717a;font-size:10px;transition:transform 150ms}
+.aj-grp.open .aj-caret{transform:rotate(90deg)}
+.aj-grp-name{flex:1;min-width:0;font-weight:600;color:#e4e4e7;font-size:12.5px}
+.aj-grp-count{flex:none;font-size:11px;color:#71717a;font-variant-numeric:tabular-nums}
+.aj-grp-count.on{color:#4ade80}
+.aj-grp-body{display:none;padding:2px 10px 8px 30px}
+.aj-grp.open .aj-grp-body{display:block}
+.aj-grp-note{font-size:11px;color:#71717a;margin:0 0 4px;line-height:1.45}
+.aj-row{display:flex;align-items:flex-start;gap:8px;padding:4px 0;cursor:pointer;line-height:1.4}
+.aj-row.hide{display:none}
+.aj-row input,.aj-grp-head input{accent-color:#34b433;flex:none;margin:2px 0 0;width:14px;height:14px;cursor:pointer}
+.aj-grp-head input{margin:0}
+.aj-pre{color:#71717a}
+.aj-tag{flex:none;font-size:10px;color:#a1a1aa;border:1px solid rgba(255,255,255,0.14);border-radius:4px;padding:0 4px;margin-left:2px}
+.aj-tag.warn{color:#fbbf24;border-color:rgba(251,191,36,0.35)}
+.aj-empty{padding:10px;color:#71717a}
 </style>
 </head>
 <body>
@@ -579,12 +601,12 @@ h1{font-size:28px;font-weight:700;letter-spacing:-0.025em;color:#fff;margin:0 0 
           <div>
             <div style="font-size:11px;font-weight:600;letter-spacing:0.06em;text-transform:uppercase;color:#71717a;margin-bottom:6px;">First-call calendars <span id="aj-cal-count" style="text-transform:none;letter-spacing:0;font-weight:500;"></span></div>
             <input id="aj-cal-filter" class="cb-add-input" placeholder="Filter calendars" oninput="ajFilterCalendars()" style="width:100%;box-sizing:border-box;padding:7px 10px;margin-bottom:6px;">
-            <div id="aj-calendars" style="max-height:260px;overflow:auto;border:1px solid rgba(255,255,255,0.07);border-radius:8px;padding:6px 8px;font-size:12px;color:#d4d4d8;"></div>
+            <div id="aj-calendars" class="aj-list"></div>
             <button type="button" onclick="ajResetCalendars()" style="margin-top:6px;background:none;border:none;color:#a78bfa;font-size:11px;cursor:pointer;padding:0;">Reset to the default first-call calendars</button>
           </div>
           <div>
             <div style="font-size:11px;font-weight:600;letter-spacing:0.06em;text-transform:uppercase;color:#71717a;margin-bottom:6px;">Skip prospects in these Sales Pipeline stages</div>
-            <div id="aj-stages" style="max-height:300px;overflow:auto;border:1px solid rgba(255,255,255,0.07);border-radius:8px;padding:6px 8px;font-size:12px;color:#d4d4d8;"></div>
+            <div id="aj-stages" class="aj-list" style="padding:6px 10px;"></div>
             <div style="font-size:11px;color:#71717a;margin-top:6px;line-height:1.5;">Opportunities that are lost, abandoned or won are always skipped. The Duplicates stage is ignored.</div>
           </div>
         </div>
@@ -837,24 +859,101 @@ function ajRender() {
   var chip = document.getElementById('aj-status-chip');
   chip.textContent = st.enabled ? '● On · daily at ' + st.run_at : '○ Off';
   chip.style.color = st.enabled ? '#4ade80' : '#71717a';
-  var cals = (d.ghl && d.ghl.calendars) || [];
-  var sorted = cals.slice().sort(function (a, b) { return (_aj.cal[b.id] ? 1 : 0) - (_aj.cal[a.id] ? 1 : 0) || a.name.localeCompare(b.name); });
-  document.getElementById('aj-calendars').innerHTML = sorted.map(function (c) {
-    return '<label data-name="' + esc(c.name.toLowerCase()) + '" style="display:flex;gap:8px;align-items:center;padding:3px 0;cursor:pointer;"><input type="checkbox" value="' + esc(c.id) + '"' + (_aj.cal[c.id] ? ' checked' : '') + ' onchange="_aj.cal[this.value]=this.checked;ajCount()"> ' + esc(c.name) + '</label>';
-  }).join('') || '<div style="color:#71717a;">No calendars loaded.</div>';
+  ajRenderCalendars();
   var stages = (d.ghl && d.ghl.stages) || [];
   document.getElementById('aj-stages').innerHTML = stages.filter(function (s) { return !/^duplicates$/i.test(s.name); }).map(function (s) {
-    return '<label style="display:flex;gap:8px;align-items:center;padding:3px 0;cursor:pointer;"><input type="checkbox" value="' + esc(s.id) + '"' + (_aj.stage[s.id] ? ' checked' : '') + ' onchange="_aj.stage[this.value]=this.checked"> ' + esc(s.name) + '</label>';
-  }).join('') || '<div style="color:#71717a;">Sales Pipeline not found.</div>';
+    return '<label class="aj-row"><input type="checkbox" value="' + esc(s.id) + '"' + (_aj.stage[s.id] ? ' checked' : '') + ' onchange="_aj.stage[this.value]=this.checked"><span>' + esc(s.name) + '</span></label>';
+  }).join('') || '<div class="aj-empty">Sales Pipeline not found.</div>';
   ajCount(); ajFilterCalendars(); ajRenderRuns();
+}
+// Calendars are grouped by what they are. The first three groups are the first
+// calls (open by default); the rest start folded so ~280 calendars stay out of the way.
+var AJ_GROUPS = [
+  { key: 'roadmap', name: 'Business Growth Roadmap Call', re: /Business Growth Roadmap/i, first: true },
+  { key: 'evaluation', name: 'Business Evaluation Call', re: /Business Evaluation/i, first: true },
+  { key: 'strategy', name: 'Strategy Session', re: /Strategy Session/i, first: true },
+  { key: 'later', name: 'Call 2 and later meetings', re: /Custom Demo|Meeting with|\b(2nd|3rd|4th|5th)\b/i,
+    note: 'Custom Demo and follow-up meetings. These are not first calls, so leave them off.' },
+  { key: 'other', name: 'Other calendars', re: null,
+    note: 'Everything else in GoHighLevel. Tick one only if reps use it for first calls.' }
+];
+var AJ_TEST_RE = /\btest\b|\bcopy for\b/i;
+function ajGroupOf(name) {
+  for (var i = 0; i < AJ_GROUPS.length; i++) if (AJ_GROUPS[i].re && AJ_GROUPS[i].re.test(name)) return AJ_GROUPS[i].key;
+  return 'other';
+}
+function ajCalLabel(name) {
+  // "QS Institute: Business Evaluation Call 4W" → "Business Evaluation Call 4W"; other prefixes stay, dimmed.
+  var m = String(name).match(/^([^:]{1,40}):\s*(.+)$/);
+  if (!m) return esc(name);
+  if (/^QS Institute$/i.test(m[1].trim())) return esc(m[2]);
+  return '<span class="aj-pre">' + esc(m[1]) + ':</span> ' + esc(m[2]);
+}
+function ajRenderCalendars() {
+  var d = _aj.data, cals = (d.ghl && d.ghl.calendars) || [];
+  var byGroup = {};
+  AJ_GROUPS.forEach(function (g) { byGroup[g.key] = []; });
+  cals.forEach(function (c) { byGroup[ajGroupOf(c.name)].push(c); });
+  _aj.open = _aj.open || {};
+  var html = AJ_GROUPS.map(function (g) {
+    var items = byGroup[g.key].sort(function (a, b) { return a.name.localeCompare(b.name); });
+    if (!items.length) return '';
+    if (_aj.open[g.key] === undefined) _aj.open[g.key] = !!g.first || items.some(function (c) { return _aj.cal[c.id]; });
+    var rows = items.map(function (c) {
+      return '<label class="aj-row" data-name="' + esc(c.name.toLowerCase()) + '" title="' + esc(c.name) + '">'
+        + '<input type="checkbox" value="' + esc(c.id) + '"' + (_aj.cal[c.id] ? ' checked' : '') + ' onchange="_aj.cal[this.value]=this.checked;ajCount()">'
+        + '<span>' + ajCalLabel(c.name) + (AJ_TEST_RE.test(c.name) ? ' <span class="aj-tag warn">test copy</span>' : '') + '</span></label>';
+    }).join('');
+    return '<div class="aj-grp' + (_aj.open[g.key] ? ' open' : '') + '" data-g="' + g.key + '">'
+      + '<div class="aj-grp-head" onclick="ajToggleGroup(\'' + g.key + '\')">'
+      + '<span class="aj-caret">▶</span>'
+      + '<input type="checkbox" data-gcheck="' + g.key + '" title="Tick or untick the whole group" onclick="event.stopPropagation()" onchange="ajCheckGroup(\'' + g.key + '\', this.checked)">'
+      + '<span class="aj-grp-name">' + esc(g.name) + '</span>'
+      + '<span class="aj-grp-count" data-gcount="' + g.key + '"></span></div>'
+      + '<div class="aj-grp-body">' + (g.note ? '<div class="aj-grp-note">' + esc(g.note) + '</div>' : '') + rows + '</div></div>';
+  }).join('');
+  document.getElementById('aj-calendars').innerHTML = html || '<div class="aj-empty">No calendars loaded.</div>';
 }
 function ajCount() {
   var n = Object.keys(_aj.cal).filter(function (k) { return _aj.cal[k]; }).length;
   document.getElementById('aj-cal-count').textContent = '(' + n + ' selected)';
+  document.querySelectorAll('#aj-calendars .aj-grp').forEach(function (grp) {
+    var key = grp.getAttribute('data-g');
+    var boxes = grp.querySelectorAll('.aj-row input'), on = 0;
+    boxes.forEach(function (b) { if (b.checked) on++; });
+    var cnt = grp.querySelector('[data-gcount]');
+    cnt.textContent = on + ' of ' + boxes.length;
+    cnt.className = 'aj-grp-count' + (on ? ' on' : '');
+    var gc = grp.querySelector('[data-gcheck]');
+    gc.checked = on > 0 && on === boxes.length;
+    gc.indeterminate = on > 0 && on < boxes.length;
+  });
 }
 function ajFilterCalendars() {
   var q = (document.getElementById('aj-cal-filter').value || '').trim().toLowerCase();
-  document.querySelectorAll('#aj-calendars label').forEach(function (l) { l.style.display = !q || l.getAttribute('data-name').indexOf(q) >= 0 ? '' : 'none'; });
+  document.querySelectorAll('#aj-calendars .aj-grp').forEach(function (grp) {
+    var key = grp.getAttribute('data-g'), shown = 0;
+    grp.querySelectorAll('.aj-row').forEach(function (row) {
+      var hit = !q || row.getAttribute('data-name').indexOf(q) >= 0;
+      row.classList.toggle('hide', !hit);
+      if (hit) shown++;
+    });
+    grp.classList.toggle('hide', !!q && !shown);
+    grp.classList.toggle('open', q ? shown > 0 : !!_aj.open[key]);
+  });
+}
+function ajToggleGroup(key) {
+  var grp = document.querySelector('#aj-calendars .aj-grp[data-g="' + key + '"]');
+  if (!grp) return;
+  _aj.open[key] = !grp.classList.contains('open');
+  grp.classList.toggle('open', _aj.open[key]);
+}
+function ajCheckGroup(key, on) {
+  // With a filter typed, only the calendars still shown are changed.
+  document.querySelectorAll('#aj-calendars .aj-grp[data-g="' + key + '"] .aj-row:not(.hide) input').forEach(function (b) {
+    b.checked = on; _aj.cal[b.value] = on;
+  });
+  ajCount();
 }
 function ajResetCalendars() {
   var d = _aj.data; if (!d || !d.ghl) return;
