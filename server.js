@@ -7199,6 +7199,14 @@ const AUTO_JOBS_SALES_PIPELINE = /^1\.\s*Sales Pipeline$/i;
 const AUTO_JOBS_SKIP_STAGE_NAMES = ['disqualified', 'deal lost', 'deal won'];
 const AUTO_JOBS_IGNORED_STAGE = /^duplicates$/i;
 const AUTO_JOBS_FINAL = ['created', 'skipped', 'gave_up'];
+// Rep-facing reason when a held call is given up (Held calls, §4).
+const AUTO_JOBS_GAVE_UP_WHY = {
+  not_marked_showed:        'The call was never marked showed or no-show in GHL.',
+  no_transcript:            'No recording of the call was found in Fireflies or Zoom.',
+  transcript_search_failed: 'The call recordings could not be searched.',
+  cap:                      'Too many first calls came in at once.',
+  create_failed:            'Deal Forge could not create the job.'
+};
 
 // GHL GET with retries on 429 / 5xx / network. 401/403 throw code 'ghl_auth'.
 async function ghlGet(path, version = '2021-07-28', tries = 3) {
@@ -7293,7 +7301,18 @@ async function decideAutoJob(ev, settings, ctx) {
   const status = String(ev.appointmentStatus || ev.appoinmentStatus || '').toLowerCase();
   if (status !== 'showed') {
     if (['noshow', 'cancelled', 'invalid'].includes(status)) return done('skipped', status === 'noshow' ? 'no_show' : status);
-    return done('held', 'not_marked_showed');       // still "confirmed": the rep may mark it later
+    // Still "confirmed": the rep may mark it later. Resolve who and what now, so
+    // the rep can be told and the dashboard can list it (Held calls, §4).
+    const rep = await getRepByGhlUserId(ev.assignedUserId).catch(() => null);
+    let who = {};
+    if (ev.contactId) {
+      try {
+        const hc = ((await ghlGet(`/contacts/${encodeURIComponent(ev.contactId)}`)) || {}).contact || {};
+        const he = String(hc.email || '').trim().toLowerCase();
+        who = { company: String(hc.companyName || '').trim() || null, email: he.includes('@') ? he : null };
+      } catch (e) { if (e.code === 'ghl_auth') throw e; }
+    }
+    return done('held', 'not_marked_showed', { ...who, rep_slug: rep ? rep.slug : null });
   }
   if (!ev.contactId) return done('skipped', 'no_contact');
 
@@ -7409,7 +7428,7 @@ async function runAutoJobs({ kind = 'manual', dryRun = false, runDate = null } =
     if (!run) return { ok: false, error: 'Today\'s run already happened.' };
     _autoJobsRunning = true;
   }
-  const summary = { created: 0, skipped: 0, held: 0, gave_up: 0, already_decided: 0, appointments: 0, calendars_failed: [] };
+  const summary = { created: 0, skipped: 0, held: 0, gave_up: 0, already_decided: 0, appointments: 0, swept: 0, calendars_failed: [] };
   const rows = [];
   try {
     const calName = Object.fromEntries(settings.meta.calendars.map(c => [c.id, c.name]));
@@ -7423,13 +7442,30 @@ async function runAutoJobs({ kind = 'manual', dryRun = false, runDate = null } =
         summary.calendars_failed.push(calName[calId] || calId);
       }
     }
+    // Sweep (Held calls, §4): held rows the calendar query did not return (out of
+    // the window, moved, deleted) are read by id and decided again, so none stays
+    // held forever. A read that fails keeps the stored reason.
+    const hr = await supabaseRequest('GET',
+      '/rest/v1/auto_job_candidates?decision=eq.held&select=appointment_id,calendar_id,contact_id,email,company,first_call_at,rep_slug,reason&order=first_call_at.asc&limit=100');
+    for (const h of (hr.status < 400 && Array.isArray(hr.body) ? hr.body : [])) {
+      if (byId.has(h.appointment_id)) continue;
+      summary.swept++;
+      const stored = { id: h.appointment_id, calendarId: h.calendar_id, contactId: h.contact_id, startTime: h.first_call_at, _stored: h };
+      try {
+        const a = ((await ghlGet(`/calendars/events/appointments/${encodeURIComponent(h.appointment_id)}`, '2021-04-15')) || {}).appointment;
+        byId.set(h.appointment_id, a && a.id && !a.deleted ? { ...a, id: h.appointment_id, _swept: true } : { ...stored, _gone: true });
+      } catch (e) {
+        if (e.code === 'ghl_auth') throw e;
+        byId.set(h.appointment_id, e.status === 404 ? { ...stored, _gone: true } : { ...stored, _readFailed: true });
+      }
+    }
     const events = [...byId.values()].sort((a, b) => Date.parse(a.startTime) - Date.parse(b.startTime));
     summary.appointments = events.length;
 
     const prev = new Map();
     if (events.length) {
       const r = await supabaseRequest('GET',
-        `/rest/v1/auto_job_candidates?appointment_id=in.(${events.map(e => encodeURIComponent(e.id)).join(',')})&select=appointment_id,decision,attempts`);
+        `/rest/v1/auto_job_candidates?appointment_id=in.(${events.map(e => encodeURIComponent(e.id)).join(',')})&select=appointment_id,decision,reason,attempts,company,email,rep_slug`);
       if (r.status < 400 && Array.isArray(r.body)) r.body.forEach(x => prev.set(x.appointment_id, x));
     }
 
@@ -7438,20 +7474,41 @@ async function runAutoJobs({ kind = 'manual', dryRun = false, runDate = null } =
       const before = prev.get(ev.id);
       if (before && AUTO_JOBS_FINAL.includes(before.decision)) { summary.already_decided++; continue; }
       let d;
-      try {
-        d = await decideAutoJob(ev, settings, { dryRun, capReached: created >= settings.max_per_run, runId: run && run.id, calendarName: calName[ev.calendarId] });
-      } catch (e) {
-        if (e.code === 'ghl_auth') throw e;
-        console.warn(`[auto-jobs] appointment ${ev.id}: ${e.message}`);
-        d = { first_call_at: ev.startTime, contact_id: ev.contactId || null, decision: 'held', reason: 'error: ' + String(e.message || e).slice(0, 120) };
-      }
-      // Held on the last run that will still see it → give up and tell the rep.
-      if (d.decision === 'held' && d.reason !== 'not_marked_showed' && d.reason !== 'cap' && Date.parse(ev.startTime) < lastChance) {
-        d = { ...d, decision: 'gave_up' };
-        if (!dryRun && d.rep_slug) {
-          await createNotification({ type: 'auto_job_failed', title: `No auto job for ${d.company || d.email || 'a first call'}`,
-            body: `Deal Forge could not make the job automatically (${String(d.reason).replace(/_/g, ' ')}). Create it from New Job.`, repId: d.rep_slug });
+      const st = ev._stored;
+      if (ev._gone) {
+        d = { first_call_at: ev.startTime, contact_id: st.contact_id, email: st.email, company: st.company, rep_slug: st.rep_slug,
+              decision: 'skipped', reason: 'appointment_deleted' };
+      } else if (ev._readFailed) {
+        d = { first_call_at: ev.startTime, contact_id: st.contact_id, email: st.email, company: st.company, rep_slug: st.rep_slug,
+              decision: 'held', reason: st.reason || 'not_marked_showed' };
+      } else {
+        try {
+          d = await decideAutoJob(ev, settings, { dryRun, capReached: created >= settings.max_per_run, runId: run && run.id, calendarName: calName[ev.calendarId] });
+        } catch (e) {
+          if (e.code === 'ghl_auth') throw e;
+          console.warn(`[auto-jobs] appointment ${ev.id}: ${e.message}`);
+          d = { first_call_at: ev.startTime, contact_id: ev.contactId || null, decision: 'held', reason: 'error: ' + String(e.message || e).slice(0, 120) };
         }
+      }
+      // Keep what an earlier run learnt if this one could not (e.g. a contact read failed).
+      if (d.decision === 'held' && before) {
+        const old = before;
+        d = { ...d, company: d.company || old.company || null, email: d.email || old.email || null, rep_slug: d.rep_slug || old.rep_slug || null };
+      }
+      const label = d.company || (d.email ? d.email.split('@')[1] : null) || 'a first call';
+      const callDay = tzParts(new Date(Date.parse(ev.startTime)), settings.meta.timezone).date;
+      // Held on the last run that will still see it → give up and tell the rep (Held calls, §4).
+      if (d.decision === 'held' && Date.parse(ev.startTime) < lastChance) {
+        d = { ...d, decision: 'gave_up' };
+        if (!dryRun) {
+          await createNotification({ type: 'auto_job_failed', title: `No auto job for ${label}`,
+            body: `${AUTO_JOBS_GAVE_UP_WHY[d.reason] || 'Deal Forge could not make the job automatically.'} First call on ${callDay}. If the prospect is still a fit, create the job from New Job.`,
+            repId: d.rep_slug || null });
+        }
+      } else if (d.decision === 'held' && d.reason === 'not_marked_showed' && !(before && before.reason === 'not_marked_showed') && !dryRun) {
+        await createNotification({ type: 'auto_job_held', title: `Mark the first call with ${label} in GHL`,
+          body: `The first call on ${callDay} is not marked showed or no-show. If it showed, mark it and the next nightly run makes the Deal Forge job.`,
+          repId: d.rep_slug || null });
       }
       if (d.decision === 'created') created++;
       summary[d.decision] = (summary[d.decision] || 0) + 1;
@@ -9512,6 +9569,37 @@ const server = http.createServer(async (req, res) => {
   }
 
   // ── PUT /api/admin/pipeline-config — save pipeline settings (singleton) ──────
+
+  // ── GET /api/auto-jobs/attention — first calls waiting on the rep (dashboard) ──
+  // Held calls, plus give-ups from the last 14 days that still have no job made
+  // after the call (specs/auto_jobs.md §4, Held calls). Same fields the jobs list
+  // already shows; no contact ids or tokens.
+  if (req.method === 'GET' && urlPath === '/api/auto-jobs/attention') {
+    setCors(res);
+    try {
+      const since = new Date(Date.now() - 14 * 86400000).toISOString();
+      const r = await supabaseRequest('GET',
+        `/rest/v1/auto_job_candidates?or=(decision.eq.held,and(decision.eq.gave_up,first_call_at.gte.${encodeURIComponent(since)}))` +
+        '&select=appointment_id,company,email,rep_slug,calendar_name,first_call_at,decision,reason,attempts,updated_at&order=first_call_at.desc&limit=100');
+      if (r.status >= 400) throw new Error(`auto_job_candidates read failed (HTTP ${r.status})`);
+      let rows = Array.isArray(r.body) ? r.body : [];
+      const emails = [...new Set(rows.filter(x => x.decision === 'gave_up' && x.email).map(x => x.email))];
+      if (emails.length) {
+        const jr = await supabaseRequest('GET',
+          `/rest/v1/jobs?prospect_email=in.(${emails.map(e => '"' + encodeURIComponent(e) + '"').join(',')})&select=prospect_email,created_at&limit=500`);
+        const jobs = jr.status < 400 && Array.isArray(jr.body) ? jr.body : [];
+        rows = rows.filter(x => x.decision !== 'gave_up' || !jobs.some(j =>
+          String(j.prospect_email || '').toLowerCase() === x.email && Date.parse(j.created_at) >= Date.parse(x.first_call_at)));
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(rows));
+    } catch (e) {
+      console.error('[GET /api/auto-jobs/attention]', e.message);
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: e.message }));
+    }
+    return;
+  }
 
   // ── Daily auto-jobs admin (specs/auto_jobs.md) ─────────────────────────────
   // GET: effective settings + GHL calendars/stages for the pickers + last runs.

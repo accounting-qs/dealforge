@@ -92,6 +92,10 @@
   ],
   "recent_milestones": [
     {
+      "date": "2026-12-07",
+      "description": "Auto-jobs: held calls are flagged, never dropped (specs/auto_jobs.md §4, Held calls). First 3 live runs (Dec 4-6): 5 jobs made, all finished; one call stayed held as 'not marked showed' and would have dropped out of the 3-day window silently. Now: a call held as not_marked_showed gets its rep and company, and the rep is notified once (auto_job_held). Every held call is given up on the last run that sees it, with an auto_job_failed notice worded by reason. Each run sweeps held rows GHL's calendar query no longer returns and reads them by id: marked showed late → job made; deleted → skipped. Jobs dashboard has a 'Calls waiting' panel with a count badge (GET /api/auto-jobs/attention): held calls plus give-ups from the last 14 days with no job yet, WAITING / NO AUTO JOB badges, reason in plain words, Create job button; rep filter and search apply. Tested in-process with fake Supabase/GHL plus jsdom. Not yet deployed."
+    },
+    {
       "date": "2026-11-30",
       "description": "Daily auto-jobs from GHL first calls (spec specs/auto_jobs.md, signed off by Gergo). Worker checks every 5 min; once a day after the run time (21:00 New York by default) it reads first calls from the last 3 days on the first-call calendars, skips no-shows/cancellations, prospects that already have a job, and Sales Pipeline Disqualified/Deal Lost/Deal Won (or lost/abandoned/won status; Duplicates opps ignored), matches the transcript of that meeting (email/domain match, within 3h), creates a v2 / AI Research job and notifies the rep. Settings → Pipeline card: on/off (ships off), run time, calendars, skip stages, cap, Preview, Run now, last runs. Dashboard AUTO badge. Migration 20261130_auto_jobs.sql. Tested in-process plus a read-only live preview against real GHL/Fireflies. Not yet deployed. Also: v2 is the default portal version for new jobs."
     },

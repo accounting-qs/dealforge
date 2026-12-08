@@ -65,6 +65,16 @@
     content: ''; position: absolute; left: 34px; top: 50%; bottom: 0;
     border-left: 1px solid rgba(139,92,246,0.35);
   }
+  /* Calls waiting panel (specs/auto_jobs.md §4, Held calls). */
+  .wait-panel { border: 1px solid rgba(245,158,11,0.28); background: rgba(245,158,11,0.04); border-radius: 12px; margin-bottom: 16px; overflow: hidden; }
+  .wait-head { display: flex; align-items: center; gap: 8px; padding: 10px 20px; border-bottom: 1px solid rgba(245,158,11,0.15); font-size: 12px; font-weight: 600; color: #fcd34d; }
+  .wait-head .wait-sub { font-weight: 400; color: #a1a1aa; }
+  .wait-count { font-size: 11px; font-weight: 700; color: #0a0a0f; background: #f59e0b; border-radius: 10px; padding: 1px 7px; }
+  .wait-row { display: flex; align-items: center; gap: 12px; padding: 12px 20px; }
+  .wait-row + .wait-row { border-top: 1px solid rgba(255,255,255,0.05); }
+  .wait-badge { font-size: 9px; font-weight: 700; letter-spacing: .04em; border-radius: 4px; padding: 1px 4px; margin-left: 6px; vertical-align: middle; }
+  .wait-badge.waiting { color: #fcd34d; border: 1px solid rgba(245,158,11,0.45); }
+  .wait-badge.gave-up { color: #fca5a5; border: 1px solid rgba(239,68,68,0.45); }
   .job-count-badge { font-size: 11px; font-weight: 500; color: #71717a; background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.06); padding: 2px 7px; border-radius: 10px; margin-left: 8px; }
   /* "Open latest" pill button on each contact row. Stops propagation so
      clicking it doesn't toggle the group. */
@@ -567,6 +577,16 @@
       </div>
     </div>
 
+    <!-- Calls waiting: first calls the daily auto-jobs run could not turn into a job yet
+         (specs/auto_jobs.md §4, Held calls). Hidden when there are none. -->
+    <div id="wait-panel" class="wait-panel" style="display:none;">
+      <div class="wait-head">
+        <span>Calls waiting</span><span id="wait-count" class="wait-count">0</span>
+        <span class="wait-sub">First calls that have no Deal Forge job yet. Each row says what's needed.</span>
+      </div>
+      <div id="wait-rows"></div>
+    </div>
+
     <!-- Job Table -->
     <div style="border:1px solid rgba(255,255,255,0.07);border-radius:12px;overflow:hidden;">
 
@@ -1055,6 +1075,20 @@ function applyFilters() {
   });
   var nr = document.getElementById('no-results');
   if (nr) nr.style.display = anyVisible ? 'none' : 'block';
+  var waiting = 0;
+  document.querySelectorAll('.wait-row').forEach(function(row) {
+    var repMatch = activeRep === 'all' || row.dataset.rep === activeRep;
+    var searchMatch = activeSearch === '' ||
+      row.dataset.email.indexOf(activeSearch) !== -1 || row.dataset.company.indexOf(activeSearch) !== -1;
+    var show = repMatch && searchMatch;
+    row.style.display = show ? 'flex' : 'none';
+    if (show) waiting++;
+  });
+  var wp = document.getElementById('wait-panel');
+  if (wp) {
+    wp.style.display = waiting ? 'block' : 'none';
+    document.getElementById('wait-count').textContent = waiting;
+  }
 }
 
 // ─── NEW JOB MODAL ───────────────────────────────────
@@ -2183,10 +2217,70 @@ function loadJobsFromServer() {
     .catch(function(err) { console.warn('[Dashboard] Could not load jobs:', err.message); });
 }
 
+// ─── CALLS WAITING (specs/auto_jobs.md §4, Held calls) ─────────────────
+var WAIT_HELD_WHY = {
+  not_marked_showed:        'Mark the call showed or no-show in GHL. If it showed, the next nightly run makes the job.',
+  no_transcript:            'Waiting for the call recording. The next nightly run checks again.',
+  transcript_search_failed: 'The recordings could not be searched. The next nightly run tries again.',
+  cap:                      'Queued for the next nightly run.'
+};
+var WAIT_GAVE_UP_WHY = {
+  not_marked_showed: 'Never marked showed in GHL, so no job was made. Create it by hand if the prospect is still a fit.',
+  no_transcript:     'No recording of the call was found. Create the job by hand if the prospect is still a fit.'
+};
+function _esc(v) {
+  return String(v == null ? '' : v).replace(/[&<>"']/g, function(c) {
+    return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+  });
+}
+function _renderWaitRow(c) {
+  var held = c.decision === 'held';
+  var email = c.email || '';
+  var company = c.company || (email ? email.split('@')[1] : '') || 'Unknown prospect';
+  var why = held ? (WAIT_HELD_WHY[c.reason] || 'Something went wrong. The next nightly run tries again.')
+                 : (WAIT_GAVE_UP_WHY[c.reason] || 'The job could not be made automatically. Create it by hand if the prospect is still a fit.');
+  var rep = _SALES_REPS_BY_SLUG[c.rep_slug || ''];
+  var badge = held
+    ? '<span class="wait-badge waiting" title="The daily auto-jobs run is still waiting on this call">WAITING</span>'
+    : '<span class="wait-badge gave-up" title="The daily auto-jobs run stopped trying. Make the job by hand.">NO AUTO JOB</span>';
+  return '<div class="wait-row" data-rep="' + _esc(c.rep_slug || '') + '" data-email="' + _esc(email.toLowerCase()) + '" data-company="' + _esc(company.toLowerCase()) + '">'
+    + '<div style="flex:1;min-width:0;">'
+    +   '<div style="font-size:13px;font-weight:500;color:#ffffff;">' + _esc(company) + badge + '</div>'
+    +   '<div style="font-size:12px;color:#71717a;margin-top:1px;">' + (email ? _esc(email) + ' · ' : '') + 'First call ' + _fmtDate(c.first_call_at) + '</div>'
+    +   '<div style="font-size:12px;color:#a1a1aa;margin-top:3px;">' + _esc(why) + '</div>'
+    + '</div>'
+    + '<div style="width:110px;font-size:12px;color:#71717a;flex-shrink:0;">' + _esc(rep ? rep.display_name : '—') + '</div>'
+    + (email
+        ? '<button class="open-latest-btn" style="flex-shrink:0;" data-email="' + _esc(email) + '" onclick="waitCreateJob(this.dataset.email)">Create job</button>'
+        : '<span style="width:84px;flex-shrink:0;"></span>')
+    + '</div>';
+}
+function waitCreateJob(email) {
+  njOpen();
+  document.getElementById('nj-email').value = email;
+  setTimeout(function() { njSearch(); }, 300);
+}
+function loadWaitingCalls() {
+  fetch('/api/auto-jobs/attention', { cache: 'no-store' })
+    .then(function(r) { return r.ok ? r.json() : []; })
+    .then(function(rows) {
+      var box = document.getElementById('wait-rows');
+      if (!box || !Array.isArray(rows)) return;
+      // Waiting first, then the give-ups; newest call first within each.
+      rows.sort(function(a, b) {
+        if (a.decision !== b.decision) return a.decision === 'held' ? -1 : 1;
+        return new Date(b.first_call_at || 0) - new Date(a.first_call_at || 0);
+      });
+      box.innerHTML = rows.map(_renderWaitRow).join('');
+      applyFilters();
+    })
+    .catch(function(err) { console.warn('[Dashboard] Could not load waiting calls:', err.message); });
+}
+
 // Default screen
 showScreen('list');
 // Load reps FIRST so rows can render their inline dropdowns correctly.
-loadSalesReps().then(loadJobsFromServer);
+loadSalesReps().then(function() { loadJobsFromServer(); loadWaitingCalls(); });
 
 // Worker version beacon — warn if more than one build is processing jobs.
 function checkWorkerStatus() {

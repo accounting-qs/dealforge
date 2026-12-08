@@ -45,7 +45,7 @@ Nothing reaches the prospect automatically. A job is internal until the rep send
 
 | # | Rule | Decision |
 |---|---|---|
-| 1 | `appointmentStatus !== 'showed'` | `skipped: not_showed` (no-show / cancelled / still confirmed). A status marked late gets picked up by a later run (lookback, §4) |
+| 1 | `appointmentStatus !== 'showed'` | no-show / cancelled → `skipped: no_show` / `cancelled`. Still *confirmed* → `held: not_marked_showed`; the rep is told, and a later run picks up a status marked late (§4, *Held calls*) |
 | 2 | Contact has no email | `skipped: no_email` |
 | 3 | A Deal Forge job exists for this email, created after this call started | `skipped: already_has_job` (the rep made it by hand) |
 | 4 | Any Sales Pipeline opportunity for the contact (stage *Duplicates* ignored) is in a skip stage, or has status `lost` / `abandoned` / `won` | `skipped: disqualified`, `lost` or `won` |
@@ -82,6 +82,20 @@ A contact with no Sales Pipeline opportunity is not blocked, because nothing say
 
 Jobs are created one at a time; the pipeline worker runs them as usual.
 
+### Held calls are flagged, never dropped (added 2026-12-07)
+
+The first runs held a call whose status was still *confirmed* (never marked showed or no-show). Once it left the 3-day window, no run saw it again, and nobody was told.
+
+- **Who and what.** A call held as `not_marked_showed` still gets the rep (appointment assignee → `sales_reps.ghl_user_id`) and the contact's company and email. That is one GHL contact read, so the rep can be told and the dashboard can show it.
+- **Tell the rep at once.** The first time a call is held as `not_marked_showed`, notify its rep (`type: 'auto_job_held'`): "Mark the first call with <company> on <date> as showed or no-show in GHL. If it showed, tonight's run makes the job."
+- **Every held call ends in a decision.** On the last run that can still see a held call (any reason, including `not_marked_showed` and `cap`), it becomes `gave_up`. The rep gets the `auto_job_failed` notification, worded by reason, which says to create the job from New Job.
+- **Sweep.** Each run also takes every `held` row that GHL's calendar query did not return and reads that appointment by id (`GET /calendars/events/appointments/:id`). It then decides it again like any other call, so a status marked late still makes a job. If the appointment is gone (404 or deleted), the row becomes `skipped: appointment_deleted`. If the read fails, the row keeps its reason and still goes through the give-up rule. So no held row stays held forever.
+- **Dashboard.** The Jobs dashboard shows a *Calls waiting* panel above the job list, with a count badge. It lists:
+  - every `held` call;
+  - every `gave_up` call from the last 14 days, unless a job exists for that email made after the call.
+
+  Each row shows the company, email, rep, call date, a WAITING or NO AUTO JOB badge, what is needed in plain words, and a **Create job** button that opens New Job for that email. The rep filter and search apply to it. Data comes from `GET /api/auto-jobs/attention`, which returns the same fields the jobs list already shows (no contact ids, no tokens).
+
 **Manual controls (Settings → Pipeline):**
 - **Preview today's run:** runs §4 steps 2–5 with no writes and lists what would be created or skipped, and why.
 - **Run now:** a real run, ignoring the time of day.
@@ -91,6 +105,7 @@ Jobs are created one at a time; the pipeline worker runs them as usual.
 ## 5. Output
 
 - **Jobs:** normal jobs, plus `extracted_data._auto`. The dashboard list shows an **Auto** badge on them; the portal is unchanged.
+- **Calls waiting** panel on the Jobs dashboard: held calls and recent give-ups (§4, *Held calls*).
 - **`auto_job_runs`**, one row per run: counts per decision, started/finished, and an error if any. Shown in Settings as "Last runs".
 - **`auto_job_candidates`**, one row per appointment seen: decision, reason, job id, rep, calendar, call time. Settings shows the last run's rows (prospect company, rep, decision, reason).
 
