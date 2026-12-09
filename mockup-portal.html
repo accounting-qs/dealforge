@@ -7865,7 +7865,11 @@ function _piRenderSourceCall(brief, extractTask) {
   var src  = brief._source || null;
   var pickId = src ? (src.id || src.fireflies_transcript_id || null) : null;
   var extractRunning = extractTask && (extractTask.status === 'pending' || extractTask.status === 'processing');
-  window._piCurrentCallId = (meta && meta.found && meta.id) || pickId || null;
+  // A call counts as "in use" only once extract actually read it (or while it
+  // is reading it). A picked call that could not be read (Fireflies down, bad
+  // key) must stay pickable, so the rep can rebuild from it once it works.
+  var pickUnread = !!(pickId && !extractRunning && !(meta && meta.found));
+  window._piCurrentCallId = (meta && meta.found && meta.id) || (extractRunning ? pickId : null) || null;
 
   // While a rebuild runs, _meta is gone and only the pick is known.
   var c = null;
@@ -7894,7 +7898,8 @@ function _piRenderSourceCall(brief, extractTask) {
   if (c.how === 'db_approved') bits.push('from approved calls');
   if (c.count > 1) bits.push('+' + (c.count - 1) + ' related call' + (c.count > 2 ? 's' : '') + ' also read');
   var note = '';
-  if (extractRunning) note = '<div style="font-size:12px;color:#93c5fd;margin-top:6px;">Rebuilding the job from this call…</div>';
+  if (pickUnread) note = '<div style="font-size:12px;color:#fbbf24;background:rgba(245,158,11,0.08);border:1px solid rgba(245,158,11,0.25);border-radius:8px;padding:8px 10px;margin-top:8px;line-height:1.5;">This call could not be read when the job ran, so the brief was built from the website only. Once the call opens in ' + (c.source === 'zoom' ? 'Zoom' : 'Fireflies') + ', use <strong style="color:#e4e4e7;">Change call</strong> and pick it again to rebuild the job from it.</div>';
+  else if (extractRunning) note = '<div style="font-size:12px;color:#93c5fd;margin-top:6px;">Rebuilding the job from this call…</div>';
   else if (brief._call_changed && brief._call_changed.at) note = '<div style="font-size:11px;color:#52525b;margin-top:6px;">Call changed ' + escHtml(new Date(brief._call_changed.at).toLocaleString()) + (brief._call_changed.from && brief._call_changed.from.title ? ' (was “' + escHtml(brief._call_changed.from.title) + '”)' : '') + '</div>';
   el.innerHTML =
     '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' + (c.source === 'db' ? '' : _piSourceBadge(c.source)) + titleLine + '</div>'
