@@ -34,6 +34,10 @@ INSERT INTO sales_assets.fireflies_config (api_key)
 SELECT ''
 WHERE NOT EXISTS (SELECT 1 FROM sales_assets.fireflies_config);
 
+-- RLS on with no policies, like zoom_config: only service_role (which bypasses
+-- RLS) can read the key; anon/authenticated get nothing even if granted later.
+ALTER TABLE sales_assets.fireflies_config ENABLE ROW LEVEL SECURITY;
+
 GRANT ALL ON sales_assets.fireflies_config TO service_role;
 GRANT USAGE, SELECT ON SEQUENCE sales_assets.fireflies_config_id_seq TO service_role;
 
