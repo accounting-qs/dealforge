@@ -2192,6 +2192,42 @@ input[type=number].roi-field-input::-webkit-outer-spin-button { -webkit-appearan
 
     <form id="prospect-info-form" onsubmit="event.preventDefault();return false;">
 
+      <!-- ── Source call — which recording the job was built from. No
+           data-col / data-brief on anything here: Save must not collect it.
+           Changing it goes through POST /api/jobs/:id/change-call. ── -->
+      <div class="pi-section" id="pi-call-section">
+        <div class="pi-section-title">Call used for this job</div>
+        <div class="pi-section-sub">The brief and every tab were built from this call. If it's the wrong call, change it here: the whole job is rebuilt from the new one.</div>
+        <div id="pi-call-current" style="font-size:13px;color:#a1a1aa;">(loading…)</div>
+        <div style="display:flex;align-items:center;gap:12px;margin-top:12px;flex-wrap:wrap;">
+          <button id="pi-call-change-btn" type="button" onclick="piOpenCallPicker()"
+            style="background:#27272a;border:1px solid #3f3f46;border-radius:6px;color:#e4e4e7;font-size:13px;font-weight:500;padding:8px 16px;cursor:pointer;font-family:inherit;">
+            Change call
+          </button>
+          <span id="pi-call-status" style="font-size:12px;color:#71717a;"></span>
+        </div>
+        <div id="pi-call-picker" style="display:none;margin-top:14px;padding:14px;border:1px solid rgba(255,255,255,0.08);border-radius:10px;background:rgba(0,0,0,0.25);">
+          <div id="pi-call-picker-head" style="font-size:12px;color:#a1a1aa;margin-bottom:10px;">Looking for this prospect's calls…</div>
+          <div class="pi-grid" style="margin-bottom:10px;">
+            <label class="pi-label"><span>Search Fireflies + Zoom by title</span><input id="pi-call-search" class="pi-input" type="text" placeholder="e.g. company or prospect name" oninput="piSearchCalls()"></label>
+            <label class="pi-label"><span>Or paste a Fireflies link</span><input id="pi-call-link" class="pi-input" type="text" placeholder="https://app.fireflies.ai/view/…::ID" oninput="piCallLinkChanged()"></label>
+          </div>
+          <div id="pi-call-link-status" style="font-size:11px;color:#71717a;margin:-4px 0 8px;"></div>
+          <div id="pi-call-list" style="display:flex;flex-direction:column;gap:6px;max-height:340px;overflow-y:auto;"></div>
+          <div style="display:flex;align-items:center;gap:10px;margin-top:12px;flex-wrap:wrap;">
+            <button id="pi-call-apply-btn" type="button" onclick="piApplyCallChange()" disabled
+              style="background:#22c55e;border:none;border-radius:6px;color:#052e16;font-size:13px;font-weight:600;padding:9px 18px;cursor:pointer;font-family:inherit;opacity:.5;">
+              ↻ Use this call &amp; rebuild job
+            </button>
+            <button type="button" onclick="piCloseCallPicker()"
+              style="background:none;border:1px solid #3f3f46;border-radius:6px;color:#a1a1aa;font-size:13px;padding:8px 14px;cursor:pointer;font-family:inherit;">
+              Cancel
+            </button>
+            <span style="font-size:11px;color:#52525b;">Rebuilding replaces the brief, the lead list, the invite and webinar copy, and the ROI numbers. Case-study picks, brand image picks and TAM settings are kept.</span>
+          </div>
+        </div>
+      </div>
+
       <!-- ── Prospect (top-level columns + brief.prospect) ── -->
       <div class="pi-section">
         <div class="pi-section-title">Prospect</div>
@@ -7802,6 +7838,223 @@ function portalSaveRep(slug) {
   });
 }
 
+// ── Source call (Prospect Infos) ─────────────────────────────────────────────
+// Which Fireflies / Zoom call the job was built from, and a picker to rebuild
+// the job from a different one (POST /api/jobs/:id/change-call).
+function _piCallUrl(source, id) {
+  return (source || 'fireflies') !== 'zoom' && id ? 'https://app.fireflies.ai/view/' + encodeURIComponent(id) : null;
+}
+function _piCallMeta(date, duration) {
+  var bits = [];
+  if (date) { var d = new Date(date); if (!isNaN(d)) bits.push(d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })); }
+  if (duration) bits.push(Math.round(duration) + ' min');
+  return bits.join(' · ');
+}
+function _piSourceBadge(source) {
+  var z = source === 'zoom';
+  return '<span style="font-size:9px;font-weight:700;letter-spacing:0.06em;padding:2px 6px;border-radius:4px;'
+    + (z ? 'background:rgba(45,140,255,0.14);border:1px solid rgba(45,140,255,0.40);color:#7db8ff;">ZOOM'
+         : 'background:rgba(139,92,246,0.14);border:1px solid rgba(139,92,246,0.40);color:#c4b5fd;">FIREFLIES') + '</span>';
+}
+
+function _piRenderSourceCall(brief, extractTask) {
+  var el = document.getElementById('pi-call-current');
+  if (!el) return;
+  brief = brief || {};
+  var meta = (brief._meta && brief._meta.transcript) || null;
+  var src  = brief._source || null;
+  var pickId = src ? (src.id || src.fireflies_transcript_id || null) : null;
+  var extractRunning = extractTask && (extractTask.status === 'pending' || extractTask.status === 'processing');
+  window._piCurrentCallId = (meta && meta.found && meta.id) || pickId || null;
+
+  // While a rebuild runs, _meta is gone and only the pick is known.
+  var c = null;
+  if (meta && meta.found && meta.id && !(extractRunning && pickId && pickId !== meta.id)) {
+    var first = (meta.transcripts || [])[0] || {};
+    var source = /zoom/.test(meta.source || '') ? 'zoom' : (meta.source === 'db_approved' ? 'db' : 'fireflies');
+    c = { id: meta.id, title: meta.title, date: meta.date, duration: first.duration, source: source, count: meta.count || 1, how: meta.source };
+  } else if (pickId) {
+    c = { id: pickId, title: src.title || src.zoom_title || null, date: src.date || null, source: src.source === 'zoom' ? 'zoom' : 'fireflies', count: 1, how: 'pick' };
+  }
+
+  if (!c) {
+    el.innerHTML = '<span style="color:#fbbf24;">No call transcript was found for this job.</span> The brief was built from the website only. Use <strong style="color:#e4e4e7;">Change call</strong> to pick the right one.';
+    return;
+  }
+  var url = _piCallUrl(c.source, c.id);
+  var titleHtml = escHtml(c.title || '(untitled call)');
+  var titleLine = url
+    ? '<a href="' + escHtml(url) + '" target="_blank" rel="noopener noreferrer" style="color:#e4e4e7;font-weight:600;text-decoration:none;border-bottom:1px solid #52525b;">' + titleHtml + ' ↗</a>'
+    : '<span style="color:#e4e4e7;font-weight:600;">' + titleHtml + '</span>';
+  var bits = [];
+  var m = _piCallMeta(c.date, c.duration);
+  if (m) bits.push(m);
+  if (src && src.picked_by && c.how !== 'db_approved') bits.push(src.picked_by === 'rep' ? 'picked by the rep' : 'picked by ' + escHtml(src.picked_by));
+  else if (!src) bits.push('found automatically');
+  if (c.how === 'db_approved') bits.push('from approved calls');
+  if (c.count > 1) bits.push('+' + (c.count - 1) + ' related call' + (c.count > 2 ? 's' : '') + ' also read');
+  var note = '';
+  if (extractRunning) note = '<div style="font-size:12px;color:#93c5fd;margin-top:6px;">Rebuilding the job from this call…</div>';
+  else if (brief._call_changed && brief._call_changed.at) note = '<div style="font-size:11px;color:#52525b;margin-top:6px;">Call changed ' + escHtml(new Date(brief._call_changed.at).toLocaleString()) + (brief._call_changed.from && brief._call_changed.from.title ? ' (was “' + escHtml(brief._call_changed.from.title) + '”)' : '') + '</div>';
+  el.innerHTML =
+    '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' + (c.source === 'db' ? '' : _piSourceBadge(c.source)) + titleLine + '</div>'
+    + (bits.length ? '<div style="font-size:12px;color:#71717a;margin-top:4px;">' + bits.join(' · ') + '</div>' : '')
+    + (!url && c.source === 'zoom' ? '<div style="font-size:11px;color:#52525b;margin-top:2px;">Zoom call ID ' + escHtml(c.id) + '</div>' : '')
+    + note;
+}
+
+var _piCallCandidates = [];
+var _piCallSel = null;   // { id, source }
+
+function piOpenCallPicker() {
+  var jobId = _getPortalJobId();
+  if (!jobId) return;
+  document.getElementById('pi-call-picker').style.display = '';
+  document.getElementById('pi-call-change-btn').style.display = 'none';
+  _piCallSel = null; _piSyncApplyBtn();
+  var head = document.getElementById('pi-call-picker-head');
+  head.textContent = 'Looking for this prospect\'s calls in Fireflies and Zoom…';
+  document.getElementById('pi-call-list').innerHTML = '';
+  fetch('/api/jobs/' + encodeURIComponent(jobId) + '/call-candidates', { cache: 'no-store' })
+    .then(function (r) { return r.json(); })
+    .then(function (d) {
+      if (d.error) throw new Error(d.error);
+      _piCallCandidates = d.candidates || [];
+      head.textContent = _piCallCandidates.length
+        ? _piCallCandidates.length + ' call' + (_piCallCandidates.length === 1 ? '' : 's') + ' found for this prospect. Pick the right one.'
+        : 'No calls found for this prospect. Search by title or paste a Fireflies link.';
+      _piRenderCallList(_piCallCandidates);
+    })
+    .catch(function (e) { head.textContent = 'Could not load calls (' + e.message + '). Search by title or paste a Fireflies link.'; });
+}
+
+function piCloseCallPicker() {
+  document.getElementById('pi-call-picker').style.display = 'none';
+  document.getElementById('pi-call-change-btn').style.display = '';
+  _piCallSel = null;
+}
+
+function _piSyncApplyBtn() {
+  var b = document.getElementById('pi-call-apply-btn');
+  if (!b) return;
+  var ok = !!(_piCallSel && _piCallSel.id && _piCallSel.id !== window._piCurrentCallId);
+  b.disabled = !ok; b.style.opacity = ok ? '1' : '.5';
+}
+
+function _piRenderCallList(cands) {
+  var list = document.getElementById('pi-call-list');
+  if (!list) return;
+  list.innerHTML = (cands || []).map(function (c, i) {
+    var src = c.source || 'fireflies';
+    var noTx = src === 'zoom' && c.has_transcript === false;
+    var isCur = c.id === window._piCurrentCallId;
+    var sel = _piCallSel && _piCallSel.id === c.id;
+    var who = (c.attendees || []).slice(0, 2).map(function (a) { return a.email || a.name; }).filter(Boolean).join(', ');
+    var meta = [_piCallMeta(c.date, c.duration), who, noTx ? 'no transcript' : '', c.dup_of_fireflies ? 'also in Fireflies' : ''].filter(Boolean).join(' · ');
+    var view = c.url
+      ? '<a href="' + escHtml(c.url) + '" target="_blank" rel="noopener noreferrer" style="flex:none;font-size:11px;font-weight:600;color:#a1a1aa;text-decoration:none;border:1px solid #3f3f46;border-radius:6px;padding:5px 8px;white-space:nowrap;">View ↗</a>'
+      : '';
+    return '<div style="display:flex;align-items:center;gap:8px;padding:8px;border-radius:8px;border:1px solid ' + (sel ? 'rgba(34,197,94,0.45)' : 'rgba(255,255,255,0.06)') + ';background:' + (sel ? 'rgba(34,197,94,0.08)' : 'transparent') + ';">'
+      + '<label style="flex:1;min-width:0;display:flex;align-items:flex-start;gap:10px;cursor:' + (noTx ? 'not-allowed' : 'pointer') + ';opacity:' + (noTx || c.dup_of_fireflies ? '.55' : '1') + ';">'
+      +   '<input type="radio" name="pi-call-pick" data-i="' + i + '"' + (sel ? ' checked' : '') + (noTx ? ' disabled' : '') + ' onchange="piPickCall(' + i + ')" style="margin-top:3px;flex:none;">'
+      +   '<div style="flex:1;min-width:0;">'
+      +     '<div style="font-size:12.5px;color:#e4e4e7;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + escHtml(c.title || 'Untitled') + '</div>'
+      +     '<div style="font-size:11px;color:#71717a;margin-top:2px;">' + escHtml(meta) + '</div>'
+      +   '</div>'
+      +   '<div style="flex:none;display:flex;gap:4px;align-items:center;">' + _piSourceBadge(src)
+      +     (isCur ? '<span style="font-size:9px;font-weight:700;letter-spacing:0.06em;padding:2px 6px;border-radius:4px;background:rgba(34,197,94,0.12);border:1px solid rgba(34,197,94,0.3);color:#86efac;">IN USE</span>' : '')
+      +   '</div>'
+      + '</label>' + view + '</div>';
+  }).join('');
+  list._cands = cands || [];
+}
+
+function piPickCall(i) {
+  var list = document.getElementById('pi-call-list');
+  var c = (list._cands || [])[i];
+  if (!c) return;
+  _piCallSel = { id: c.id, source: c.source || 'fireflies', title: c.title || null };
+  var linkEl = document.getElementById('pi-call-link');
+  if (linkEl) linkEl.value = '';
+  document.getElementById('pi-call-link-status').textContent = '';
+  _piRenderCallList(list._cands);
+  _piSyncApplyBtn();
+}
+
+var _piCallSearchTimer = null;
+function piSearchCalls() {
+  var q = (document.getElementById('pi-call-search').value || '').trim();
+  var head = document.getElementById('pi-call-picker-head');
+  clearTimeout(_piCallSearchTimer);
+  if (q.length < 2) { _piRenderCallList(_piCallCandidates); return; }
+  head.textContent = 'Searching…';
+  _piCallSearchTimer = setTimeout(function () {
+    fetch('/api/transcripts/search?job_id=' + encodeURIComponent(_getPortalJobId() || '') + '&q=' + encodeURIComponent(q))
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        var c = d.candidates || [];
+        head.textContent = c.length ? c.length + ' result' + (c.length === 1 ? '' : 's') + '. Pick one.' : 'No calls match that title.';
+        _piRenderCallList(c);
+      })
+      .catch(function () { head.textContent = 'Search failed. Try again.'; });
+  }, 400);
+}
+
+// Same parsing as the New Job picker's pasted-link box.
+function _piParseFirefliesId(input) {
+  var s = String(input || '').trim();
+  if (!s) return null;
+  var m = s.match(/::([A-Za-z0-9_-]{8,})/);
+  if (m) return m[1];
+  m = s.match(/\/(?:transcript|view|notepad|share)\/([A-Za-z0-9_-]{8,})/);
+  if (m) return m[1];
+  if (s.indexOf('/') >= 0) {
+    var last = s.split(/[?#]/)[0].split('/').filter(Boolean).pop();
+    if (last && /^[A-Za-z0-9_-]{8,}$/.test(last)) return last;
+  }
+  return /^[A-Za-z0-9_-]{8,}$/.test(s) ? s : null;
+}
+
+function piCallLinkChanged() {
+  var raw = (document.getElementById('pi-call-link').value || '').trim();
+  var st = document.getElementById('pi-call-link-status');
+  if (!raw) { st.textContent = ''; if (_piCallSel && _piCallSel.manual) _piCallSel = null; _piSyncApplyBtn(); return; }
+  var id = _piParseFirefliesId(raw);
+  if (!id) { st.style.color = '#fca5a5'; st.textContent = 'Could not find a Fireflies ID in that link.'; _piCallSel = null; _piSyncApplyBtn(); return; }
+  _piCallSel = { id: id, source: 'fireflies', title: null, manual: true };
+  st.style.color = id === window._piCurrentCallId ? '#fbbf24' : '#86efac';
+  st.textContent = id === window._piCurrentCallId ? 'That is the call already in use.' : 'Using Fireflies transcript ' + id;
+  var list = document.getElementById('pi-call-list');
+  _piRenderCallList(list._cands || []);
+  _piSyncApplyBtn();
+}
+
+async function piApplyCallChange() {
+  var jobId = _getPortalJobId();
+  if (!jobId || !_piCallSel) return;
+  var label = _piCallSel.title ? '“' + _piCallSel.title + '”' : 'Fireflies transcript ' + _piCallSel.id;
+  if (!confirm('Rebuild this job from ' + label + '?\n\nThe whole job runs again from the new call (about 5–10 minutes):\n  • The brief is re-extracted from the new call\n  • Lead list, TAM, invite and webinar copy, ROI model are regenerated\n  • Your copy and number edits are cleared, and so are revealed lead emails\n\nKept: case-study picks, brand image/colour picks, TAM method and notes.\nCosts a full job run (Claude, Apify, Apollo).')) return;
+  var btn = document.getElementById('pi-call-apply-btn');
+  var st  = document.getElementById('pi-call-status');
+  btn.disabled = true; btn.style.opacity = '.5';
+  st.style.color = '#94a3b8'; st.textContent = 'Checking the call and restarting the job…';
+  try {
+    var r = await fetch('/api/jobs/' + encodeURIComponent(jobId) + '/change-call', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ transcript_id: _piCallSel.id, transcript_source: _piCallSel.source })
+    });
+    var d = await r.json().catch(function () { return {}; });
+    if (!r.ok || d.error) throw new Error(d.error || ('HTTP ' + r.status));
+    st.style.color = '#4ade80';
+    st.textContent = '✓ Rebuilding from “' + ((d.call && d.call.title) || _piCallSel.id) + '”. Reloading…';
+    piCloseCallPicker();
+    setTimeout(function () { window.location.reload(); }, 1000);
+  } catch (e) {
+    st.style.color = '#f87171'; st.textContent = '✗ ' + e.message;
+    _piSyncApplyBtn();
+  }
+}
+
 function _initProspectInfoTab(session) {
   if (typeof IS_EDIT_MODE === 'undefined' || !IS_EDIT_MODE) return;
   const tabBtn = document.getElementById('tab-btn-prospect-info');
@@ -7810,6 +8063,7 @@ function _initProspectInfoTab(session) {
   const brief = (session && session.extracted)    || {};
   const transcriptFound = !!(brief._meta && brief._meta.transcript && brief._meta.transcript.found);
   if (typeof _piInitTamMethod === 'function') _piInitTamMethod(brief);
+  _piRenderSourceCall(brief, (window._latestJobTasks || {}).extract);
   const repSlug = (session && session.job && session.job.rep_name)
                || (window._latestJob && window._latestJob.rep_name)
                || '';

@@ -2943,6 +2943,114 @@ function candidateSourceUrl(t) {
   return t.id ? `https://app.fireflies.ai/view/${t.id}` : null;
 }
 
+// Rank Fireflies + Zoom candidates for a prospect, best Call 1 first. Shared by
+// the New Job picker (/api/prefetch) and the Prospect Infos "change call" picker
+// so both list the same calls in the same order. Mutates: sets _call1_score and
+// _dup_of_fireflies on each candidate. Returns a new sorted array.
+function rankCallCandidates(ffCandidates, zoomCandidates, email) {
+  (ffCandidates || []).forEach(t => { t._source = 'fireflies'; });
+  const merged = [...(ffCandidates || []), ...(zoomCandidates || [])];
+  // Fireflies outranks Zoom at the same tier (richer data, better diarization);
+  // within a source, exact_email wins. See spec §5.
+  const rankOf = (c) => {
+    const mk = c._match_kind || 'loose';
+    if ((c._source || 'fireflies') === 'fireflies') return mk === 'exact_email' ? 100 : mk === 'domain' ? 90 : 80;
+    return mk === 'exact_email' ? 60 : mk === 'domain' ? 50 : mk === 'title' ? 40 : 20;
+  };
+  const dateMs = (c) => new Date(c.date || c.dateString || 0).getTime() || 0;
+  // Scaling rankOf by 10 keeps its tiers dominant (100-point gaps) while
+  // letting call1Score (~±105) reorder within and across adjacent tiers —
+  // so a titled "Business Evaluation" beats a newer "3rd Meeting", but a
+  // Fireflies exact-email match still beats a loose Zoom one.
+  const score = (c) => rankOf(c) * 10 + call1Score(c, email);
+  merged.forEach(c => { c._call1_score = call1Score(c, email); c._rank_score = score(c); });
+  merged.sort((a, b) => score(b) - score(a) || dateMs(b) - dateMs(a) || (b.duration || 0) - (a.duration || 0));
+
+  // Mark (don't drop) a Zoom call that looks like the same meeting as a
+  // Fireflies one — same day + duration within 3 min — so the UI can
+  // de-emphasize the duplicate while still listing everything from both.
+  const ffDays = (ffCandidates || []).map(t => ({ day: String(t.date || t.dateString || '').slice(0, 10), dur: t.duration || 0 }));
+  (zoomCandidates || []).forEach(z => {
+    const zd = String(z.date || '').slice(0, 10), zdur = z.duration || 0;
+    z._dup_of_fireflies = !!zd && ffDays.some(f => f.day && f.day === zd && Math.abs((f.dur || 0) - zdur) <= 3);
+  });
+  return merged;
+}
+
+// The picker row a browser sees — heavy blobs (sentences, Zoom download URLs)
+// stay on the server.
+function publicCallCandidate(t, matchKindOverride) {
+  return {
+    id:               t.id,
+    source:           t._source || 'fireflies',
+    title:            t.title || null,
+    duration:         t.duration || 0,
+    date:             t.date || t.dateString || null,
+    attendees:        (t.meeting_attendees || []).map(a => ({ email: a.email || null, name: a.displayName || a.name || null })),
+    match_kind:       matchKindOverride || t._match_kind || 'loose',
+    has_transcript:   t._source === 'zoom' ? !!(t._zoom && t._zoom.hasTranscript) : true,
+    dup_of_fireflies: !!t._dup_of_fireflies,
+    call1_score:      t._call1_score || 0,
+    url:              candidateSourceUrl(t)
+  };
+}
+
+// Candidates the Prospect Infos picker last listed, per job, so a picked Zoom
+// call can reuse its transcript download URL (the browser never sees it).
+// In-memory and short-lived: on a miss, change-call re-fetches the Zoom
+// transcript by uuid instead.
+const _jobCallCandidates = new Map();   // jobId → { at, byId: Map }
+const JOB_CALL_CANDIDATES_TTL_MS = 30 * 60 * 1000;
+function rememberJobCallCandidates(jobId, list) {
+  const now = Date.now();
+  for (const [k, v] of _jobCallCandidates) if (now - v.at > JOB_CALL_CANDIDATES_TTL_MS) _jobCallCandidates.delete(k);
+  const cur = _jobCallCandidates.get(jobId);
+  const byId = cur && now - cur.at <= JOB_CALL_CANDIDATES_TTL_MS ? cur.byId : new Map();
+  (list || []).forEach(c => { if (c && c.id) byId.set(c.id, c); });
+  _jobCallCandidates.set(jobId, { at: now, byId });
+}
+function recallJobCallCandidate(jobId, id) {
+  const cur = _jobCallCandidates.get(jobId);
+  if (!cur || Date.now() - cur.at > JOB_CALL_CANDIDATES_TTL_MS) return null;
+  return cur.byId.get(id) || null;
+}
+
+// What a call change keeps from the old brief. Everything the old call produced
+// (the brief, copy, numbers, leads) goes; the rep's choices that are not about
+// the call stay: how TAM is sized, their TAM notes, the research-keyword switch,
+// which client case studies show where, and their brand image/colour picks
+// (those come from the website, which does not change with the call).
+const CALL_CHANGE_KEEP_OVERRIDES = [
+  'cs_pin_lead_list', 'cs_pin_invite', 'cs_pin_webinar', 'cs_pin_roi',
+  'cs_default_invite', 'cs_default_webinar',
+  'webinar_logo_url', 'webinar_hero_image_url', 'webinar_headshot_url',
+  'webinar_primary_color', 'webinar_secondary_color', 'webinar_accent_color'
+];
+function briefForCallChange(oldBrief, pick) {
+  const old = oldBrief || {};
+  const next = {};
+  // Auto-escalation moved an 'apollo' job to 'research' on its own; a fresh run
+  // starts from what the rep actually chose.
+  const esc = old._tam_auto_escalated;
+  next.tam_method = (esc && esc.from) || old.tam_method || 'research';
+  if (old.tam_notes) next.tam_notes = old.tam_notes;
+  if (old.research_filters_off) next.research_filters_off = true;
+  const ov = {};
+  for (const k of CALL_CHANGE_KEEP_OVERRIDES) {
+    if (old._overrides && old._overrides[k] != null && old._overrides[k] !== '') ov[k] = old._overrides[k];
+  }
+  if (Object.keys(ov).length) next._overrides = { ...ov, _updated_at: new Date().toISOString() };
+  next._source = pick;
+  const prevT = old._meta && old._meta.transcript;
+  const prevId = (old._source && (old._source.id || old._source.fireflies_transcript_id)) || (prevT && prevT.id) || null;
+  next._call_changed = {
+    from: prevId ? { id: prevId, title: (prevT && prevT.title) || null, source: (old._source && old._source.source) || 'fireflies' } : null,
+    to:   { id: pick.id, source: pick.source },
+    at:   new Date().toISOString()
+  };
+  return next;
+}
+
 // Discover candidate Zoom cloud recordings for a prospect. Mirrors the shape of
 // findFirefliesTranscripts so the prefetch picker can merge both sources. Matches
 // by attendee email (exact_email), attendee email domain (domain), and prospect
@@ -10144,51 +10252,14 @@ const server = http.createServer(async (req, res) => {
             findFirefliesTranscripts(email, contactInfo),
             findZoomRecordings(email, contactInfo)
           ]);
-          (ffCandidates || []).forEach(t => { t._source = 'fireflies'; });
-
-          // Merge + rank. Fireflies outranks Zoom at the same tier (richer data,
-          // better diarization); within a source, exact_email wins. See spec §5.
-          const merged = [...(ffCandidates || []), ...(zoomCandidates || [])];
-          const rankOf = (c) => {
-            const mk = c._match_kind || 'loose';
-            if ((c._source || 'fireflies') === 'fireflies') return mk === 'exact_email' ? 100 : mk === 'domain' ? 90 : 80;
-            return mk === 'exact_email' ? 60 : mk === 'domain' ? 50 : mk === 'title' ? 40 : 20;
-          };
-          const dateMs = (c) => new Date(c.date || c.dateString || 0).getTime() || 0;
-          // Scaling rankOf by 10 keeps its tiers dominant (100-point gaps) while
-          // letting call1Score (~±105) reorder within and across adjacent tiers —
-          // so a titled "Business Evaluation" beats a newer "3rd Meeting", but a
-          // Fireflies exact-email match still beats a loose Zoom one.
-          const score = (c) => rankOf(c) * 10 + call1Score(c, email);
-          merged.forEach(c => { c._call1_score = call1Score(c, email); });
-          merged.sort((a, b) => score(b) - score(a) || dateMs(b) - dateMs(a) || (b.duration || 0) - (a.duration || 0));
+          // Merge + rank (shared with the Prospect Infos call picker).
+          const merged = rankCallCandidates(ffCandidates, zoomCandidates, email);
           console.log(`[prefetch] ranked ${merged.length} candidate(s): ` +
-            merged.slice(0, 5).map(c => `"${c.title}" ${(c.duration||0).toFixed(0)}m [${c._match_kind}] score=${score(c)}`).join(' | '));
-
-          // Mark (don't drop) a Zoom call that looks like the same meeting as a
-          // Fireflies one — same day + duration within 3 min — so the UI can
-          // de-emphasize the duplicate while still listing everything from both.
-          const ffDays = (ffCandidates || []).map(t => ({ day: String(t.date || t.dateString || '').slice(0, 10), dur: t.duration || 0 }));
-          (zoomCandidates || []).forEach(z => {
-            const zd = String(z.date || '').slice(0, 10), zdur = z.duration || 0;
-            z._dup_of_fireflies = !!zd && ffDays.some(f => f.day && f.day === zd && Math.abs((f.dur || 0) - zdur) <= 3);
-          });
+            merged.slice(0, 5).map(c => `"${c.title}" ${(c.duration||0).toFixed(0)}m [${c._match_kind}] score=${c._rank_score}`).join(' | '));
 
           // Public candidate list — strip heavy blobs; surface source + match_kind
           // + has_transcript as clean fields the picker renders.
-          const publicCandidates = merged.slice(0, 12).map(t => ({
-            id:               t.id,
-            source:           t._source || 'fireflies',
-            title:            t.title || null,
-            duration:         t.duration || 0,
-            date:             t.date || t.dateString || null,
-            attendees:        (t.meeting_attendees || []).map(a => ({ email: a.email || null, name: a.displayName || a.name || null })),
-            match_kind:       t._match_kind || 'loose',
-            has_transcript:   t._source === 'zoom' ? !!(t._zoom && t._zoom.hasTranscript) : true,
-            dup_of_fireflies: !!t._dup_of_fireflies,
-            call1_score:      t._call1_score || 0,
-            url:              candidateSourceUrl(t)
-          }));
+          const publicCandidates = merged.slice(0, 12).map(t => publicCallCandidate(t));
           // Suggest the best usable candidate (Zoom rows with no transcript can't feed extract).
           const suggested = publicCandidates.find(c => c.has_transcript) || publicCandidates[0] || null;
 
@@ -10535,6 +10606,9 @@ const server = http.createServer(async (req, res) => {
           persistProgress(prefetchId, { force: true });
         }
       }
+      // Same for the Prospect Infos call picker on an existing job.
+      const searchJobId = (qs.get('job_id') || '').trim();
+      if (searchJobId) rememberJobCallCandidates(searchJobId, merged);
 
       const candidates = merged.map(t => ({
         id:             t.id,
@@ -10796,6 +10870,111 @@ const server = http.createServer(async (req, res) => {
       console.error('[POST /api/jobs/:id/regenerate]', e.message);
       res.writeHead(500, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: e.message }));
+    }
+    return;
+  }
+
+  // ── GET /api/jobs/:id/call-candidates — calls this job could be built from ──
+  // The same Fireflies + Zoom search and ranking the New Job picker uses, run
+  // for an existing job's prospect so the rep can swap the source call from
+  // Prospect Infos. Read-only. Title search: /api/transcripts/search?job_id=.
+  if (req.method === 'GET' && /^\/api\/jobs\/[^/]+\/call-candidates$/.test(urlPath)) {
+    setCors(res);
+    const jobId = urlPath.split('/')[3];
+    try {
+      const job = await getJob(jobId);
+      if (!job) { res.writeHead(404, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: 'Job not found' })); return; }
+      const email = String(job.prospect_email || '').toLowerCase();
+      const contactInfo = { name: job.prospect_name || null, company: job.prospect_company || null, website: job.prospect_website || null };
+      const [ff, zoom] = await Promise.all([
+        email ? findFirefliesTranscripts(email, contactInfo).catch(() => []) : [],
+        email ? findZoomRecordings(email, contactInfo).catch(() => []) : []
+      ]);
+      const merged = rankCallCandidates(ff, zoom, email);
+      rememberJobCallCandidates(jobId, merged);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ candidates: merged.slice(0, 12).map(t => publicCallCandidate(t)) }));
+    } catch (e) {
+      console.error('[GET /api/jobs/:id/call-candidates]', e.message);
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: e.message }));
+    }
+    return;
+  }
+
+  // ── POST /api/jobs/:id/change-call — rebuild the job from a different call ──
+  // Body: { transcript_id, transcript_source: 'fireflies' | 'zoom' }.
+  // The job was built from the wrong call (or a better one turned up). This is
+  // a fresh run on the same job id: the brief, every step's output and the
+  // rep's copy/number edits all came from the old call, so they go; the rep's
+  // choices that are not about the call stay (briefForCallChange). Then the
+  // pipeline starts again exactly as a new job does — extract reads the picked
+  // call, Stage 2 and 3 follow.
+  if (req.method === 'POST' && /^\/api\/jobs\/[^/]+\/change-call$/.test(urlPath)) {
+    setCors(res);
+    const jobId = urlPath.split('/')[3];
+    const fail = (code, error) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error })); };
+    try {
+      const body   = await parseBody(req);
+      const id     = String(body.transcript_id || '').trim();
+      const source = body.transcript_source === 'zoom' ? 'zoom' : 'fireflies';
+      if (!id || id.length > 300) return fail(400, 'transcript_id required');
+      const job = await getJob(jobId);
+      if (!job) return fail(404, 'Job not found');
+
+      // A step mid-run would write its old-call output over the reset.
+      const tasks = await getTasksByJobId(jobId);
+      const running = tasks.filter(t => t.status === 'processing').map(t => t.task_type);
+      if (running.length) return fail(409, `A step is running right now (${running.join(', ')}). Try again when it finishes.`);
+
+      // Check the call is readable BEFORE wiping anything.
+      const pick = {
+        source, id,
+        fireflies_transcript_id: source === 'fireflies' ? id : null,
+        picked_by: body.picked_by === 'agent' ? 'agent' : 'rep',
+        picked_at: new Date().toISOString()
+      };
+      let title = null, date = null;
+      if (source === 'fireflies') {
+        const detail = await fetchTranscriptDetail(id);
+        if (!detail) return fail(400, 'Fireflies transcript not found or not accessible. Check the link.');
+        if (!(detail.sentences || []).length) return fail(400, 'That Fireflies call has no transcript yet.');
+        title = detail.title || null; date = detail.dateString || null;
+      } else {
+        const cand = recallJobCallCandidate(jobId, id);
+        const url  = cand && cand._zoom && cand._zoom.transcriptDownloadUrl;
+        if (url) {
+          title = cand.title || null; date = cand.date || null;
+        } else {
+          const zt = await fetchZoomTranscriptDetail(id);
+          if (!zt || !(zt.sentences || []).length) return fail(400, 'That Zoom call has no transcript available.');
+          title = zt.title || null; date = zt.date || null;
+        }
+        pick.zoom_transcript_url = url || null;
+        pick.zoom_title = title;
+      }
+      // Shown on Prospect Infos while the rebuild runs (before extract writes _meta).
+      pick.title = title;
+      pick.date  = date;
+
+      const brief = briefForCallChange(job.extracted_data, pick);
+      await supabaseRequest('DELETE', `/rest/v1/tasks?job_id=eq.${jobId}`);
+      const r = await supabaseRequest('PATCH', `/rest/v1/jobs?id=eq.${jobId}`, {
+        extracted_data: brief,
+        brand_data:     null,
+        research_data:  null,
+        status:         'processing',
+        completed_at:   null,
+        updated_at:     new Date().toISOString()
+      }, { 'Prefer': 'return=minimal' });
+      if (r.status >= 400) throw new Error(`Supabase PATCH failed: ${r.status}`);
+      await createTasks(jobId, ['extract', 'prospect_research', 'lead_list']);
+      console.log(`[change-call] Job ${jobId}: ${brief._call_changed.from ? brief._call_changed.from.id : '(none)'} → ${source}:${id} "${title || ''}" — pipeline restarted`);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, call: { id, source, title, date }, kept_overrides: Object.keys((brief._overrides || {})).filter(k => k !== '_updated_at') }));
+    } catch (e) {
+      console.error('[POST /api/jobs/:id/change-call]', e.message);
+      fail(500, e.message);
     }
     return;
   }
