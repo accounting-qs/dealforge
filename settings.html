@@ -405,8 +405,34 @@ h1{font-size:28px;font-weight:700;letter-spacing:-0.025em;color:#fff;margin:0 0 
     </div>
   </div>
 
-  <!-- ── Integrations section (Zoom) ────────────────────────────────────── -->
+  <!-- ── Integrations section (Fireflies, Zoom, MCP) ────────────────────── -->
   <div class="section" id="section-integrations">
+    <div class="cb-card" id="ff-card">
+      <div class="cb-head">
+        <div class="cb-head-title">
+          <strong>Fireflies</strong>
+          <span>Main transcript source for every job</span>
+        </div>
+        <div id="ff-status-chip" style="font-size:11px;font-weight:600;color:#71717a;">—</div>
+      </div>
+      <div class="cb-body">
+        <p style="font-size:12px;color:#71717a;line-height:1.6;margin:0 0 14px;">
+          Deal Forge reads call transcripts from Fireflies for new jobs, the nightly auto-jobs and the call picker. In Fireflies, open <strong style="color:#a1a1aa;">Settings → Developer settings</strong>, copy the API key and paste it below. Use the account that records the sales calls. The key is checked with Fireflies before it is saved.
+        </p>
+        <div id="ff-alert" style="display:none;font-size:12px;line-height:1.5;border-radius:8px;padding:9px 12px;margin-bottom:14px;"></div>
+        <div style="margin-bottom:4px;">
+          <label style="display:block;font-size:11px;font-weight:600;color:#a1a1aa;margin-bottom:5px;">API key</label>
+          <input type="password" id="ff-api-key" placeholder="paste Fireflies API key" autocomplete="off" style="width:100%;box-sizing:border-box;background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.1);border-radius:8px;padding:9px 12px;color:#e4e4e7;font-size:13px;font-family:inherit;">
+        </div>
+        <div style="display:flex;align-items:center;gap:12px;margin-top:14px;flex-wrap:wrap;">
+          <button class="cb-add-btn" id="ff-save-btn" onclick="ffSaveConfig()">Save key</button>
+          <button class="cb-add-btn" id="ff-test-btn" onclick="ffTest()" style="background:rgba(255,255,255,0.06);">Test connection</button>
+          <span id="ff-status" style="font-size:11px;color:#71717a;"></span>
+        </div>
+        <div id="ff-test-result" style="margin-top:14px;font-size:12px;color:#a1a1aa;line-height:1.6;"></div>
+      </div>
+    </div>
+
     <div class="cb-card">
       <div class="cb-head">
         <div class="cb-head-title">
@@ -679,6 +705,7 @@ function switchSection(name, event) {
     repLoadAll();
   }
   if (name === 'integrations') {
+    ffLoadConfig();
     zoomLoadConfig();
     mcpLoadConfig();
   }
@@ -689,6 +716,103 @@ function switchSection(name, event) {
     plLoadConfig();
     ajLoad();
   }
+}
+
+// ── Integrations: Fireflies ────────────────────────────────────────────────
+function ffAlert(kind, html) {
+  var a = document.getElementById('ff-alert');
+  if (!html) { a.style.display = 'none'; a.innerHTML = ''; return; }
+  var c = kind === 'bad'  ? ['#fca5a5', 'rgba(239,68,68,0.08)',  'rgba(239,68,68,0.3)']
+        : kind === 'warn' ? ['#fbbf24', 'rgba(245,158,11,0.08)', 'rgba(245,158,11,0.25)']
+        :                   ['#86efac', 'rgba(52,180,51,0.08)',  'rgba(52,180,51,0.25)'];
+  a.style.display = 'block';
+  a.style.color = c[0]; a.style.background = c[1]; a.style.border = '1px solid ' + c[2];
+  a.innerHTML = html;
+}
+
+async function ffLoadConfig() {
+  try {
+    var r = await fetch('/api/admin/fireflies-config', { cache: 'no-store' });
+    var c = await r.json();
+    if (!r.ok) throw new Error(c.error || ('HTTP ' + r.status));
+    var inp = document.getElementById('ff-api-key');
+    inp.value = '';
+    inp.placeholder = c.has_key ? ('•••••••• ' + c.key_last4 + ' saved. Paste a new key to replace it')
+                                : 'paste Fireflies API key';
+    var chip = document.getElementById('ff-status-chip');
+    var broken = !!c.last_error;
+    chip.textContent = !c.configured ? '○ Not configured' : broken ? '● Key rejected' : '● Configured';
+    chip.style.color = !c.configured ? '#71717a' : broken ? '#f87171' : '#34b433';
+
+    if (c.table_missing) {
+      ffAlert('warn', 'The Fireflies settings table is not set up yet, so a key can\'t be saved here. Run the <code>20261209_fireflies_config</code> migration.');
+    } else if (broken && c.last_error.code === 'no_key') {
+      ffAlert('bad', 'No Fireflies key is set, so jobs are built without their call. Paste a key below.');
+    } else if (broken) {
+      ffAlert('bad', '<strong>Fireflies is rejecting the ' + (c.in_use === 'env' ? 'server fallback key (…' + esc(c.env_last4 || '') + ')' : 'saved key (…' + esc(c.key_last4 || '') + ')') + '.</strong> '
+        + 'Jobs are being built without their call until it\'s replaced. Fireflies said: ' + esc(c.last_error.message || c.last_error.code)
+        + ' <span style="color:#71717a;">(' + esc(String(c.last_error.at || '').replace('T', ' ').slice(0, 16)) + ' UTC)</span>');
+    } else if (c.in_use === 'env') {
+      ffAlert('warn', 'Using the server fallback key (…' + esc(c.env_last4 || '') + ') from Render. Save a key here and it will be used instead.');
+    } else {
+      ffAlert(null);
+    }
+  } catch (e) {
+    document.getElementById('ff-status').textContent = 'Failed to load: ' + e.message;
+  }
+}
+
+async function ffSaveConfig() {
+  var btn = document.getElementById('ff-save-btn');
+  var status = document.getElementById('ff-status');
+  var key = document.getElementById('ff-api-key').value.trim();
+  if (!key) { status.textContent = 'Paste a key first.'; return; }
+  btn.disabled = true; status.textContent = 'Checking the key with Fireflies…';
+  try {
+    var r = await fetch('/api/admin/fireflies-config', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ api_key: key })
+    });
+    var d = await r.json().catch(function () { return {}; });
+    if (!r.ok || !d.saved) throw new Error(d.error || ('HTTP ' + r.status));
+    status.textContent = '';
+    var who = d.account && (d.account.email || d.account.name);
+    showToast('Fireflies key saved' + (who ? ' (' + who + ')' : ''));
+    document.getElementById('ff-test-result').innerHTML = ffRenderTest({ ok: true, account: d.account, latest: d.latest, key_source: 'settings' });
+    await ffLoadConfig();
+  } catch (e) {
+    status.textContent = '';
+    ffAlert('bad', 'Not saved. ' + esc(e.message));
+  } finally { btn.disabled = false; }
+}
+
+async function ffTest() {
+  var btn = document.getElementById('ff-test-btn');
+  var out = document.getElementById('ff-test-result');
+  btn.disabled = true; out.innerHTML = '<span style="color:#71717a;">Testing…</span>';
+  try {
+    var r = await fetch('/api/fireflies/test', { cache: 'no-store' });
+    var d = await r.json();
+    out.innerHTML = ffRenderTest(d);
+    await ffLoadConfig();
+  } catch (e) {
+    out.innerHTML = '<span style="color:#f87171;">Test failed: ' + esc(e.message) + '</span>';
+  } finally { btn.disabled = false; }
+}
+
+function ffRenderTest(d) {
+  if (!d || (d.error && d.ok === undefined)) {
+    return '<span style="color:#f87171;">✗ Error: ' + esc((d && d.error) || 'no response') + '</span>';
+  }
+  if (!d.ok) {
+    return '<span style="color:#f87171;">✗ Not connected</span>: ' + esc(d.message || d.code || 'Fireflies rejected the key');
+  }
+  var src = d.key_source === 'env' ? ' · using the server fallback key' : '';
+  var who = d.account ? esc([d.account.name, d.account.email].filter(Boolean).join(' · ')) : '';
+  var html = '<span style="color:#34b433;">✓ Connected</span>' + (who ? ' as ' + who : '') + src;
+  if (d.latest) html += '<br><span style="color:#71717a;">Latest meeting: ' + esc(d.latest.title || '(untitled)') + (d.latest.date ? ' · ' + esc(String(d.latest.date).slice(0, 10)) : '') + '</span>';
+  return html;
 }
 
 // ── Integrations: Zoom ─────────────────────────────────────────────────────

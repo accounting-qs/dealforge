@@ -35,7 +35,7 @@ If both empty: task fails with `"No Fireflies content available"` — hard fail,
 
 **Fireflies GraphQL API**
 - Endpoint: `https://api.fireflies.ai/graphql`
-- Auth: `Authorization: Bearer <FIREFLIES_API_KEY>` (env var)
+- Auth: `Authorization: Bearer <key>`. The key is saved in Settings → Integrations → Fireflies (`sales_assets.fireflies_config`, read by `getFirefliesKey()`); the `FIREFLIES_API_KEY` env var is only a fallback while none is saved
 - Query: fetch transcript by `id`, read `notes` field (primary), `transcript` field (fallback)
 - On 401: hard fail — invalid key
 - On 404: hard fail — meeting ID not found, rep entered wrong ID

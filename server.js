@@ -3117,20 +3117,85 @@ async function findZoomRecordings(email, contactInfo = {}) {
 }
 
 // ── Fireflies GraphQL helper ──────────────────────────────────────────────────
-async function firefliesQuery(gql, variables) {
+// ── Fireflies API key ────────────────────────────────────────────────────────
+// The key lives in the DB (sales_assets.fireflies_config, edited in Settings →
+// Integrations → Fireflies). FIREFLIES_API_KEY is only a fallback while no key
+// is saved there. Cached for a minute; a save calls invalidateFirefliesKey() so
+// a new key takes effect on the next Fireflies call.
+let _ffKeyCache = { key: '', source: 'none', at: 0 };
+const FF_KEY_TTL_MS = 60 * 1000;
+// Last Fireflies outcome seen by this process, so Settings can say "Fireflies
+// rejected the key" instead of the failure only showing up in Render's logs.
+let _ffLastError = null;   // { code, message, at }
+let _ffLastOkAt  = null;
+let _ffLastTrialError = null;   // the last failed test of an unsaved key
+
+function invalidateFirefliesKey() { _ffKeyCache = { key: '', source: 'none', at: 0 }; }
+
+async function getFirefliesKey() {
+  if (_ffKeyCache.at && Date.now() - _ffKeyCache.at < FF_KEY_TTL_MS) return _ffKeyCache;
+  let dbKey = '';
+  try {
+    const r = await supabaseRequest('GET', '/rest/v1/fireflies_config?order=id.asc&limit=1');
+    const row = r.status < 400 && Array.isArray(r.body) ? r.body[0] : null;
+    dbKey = String((row && row.api_key) || '').trim();
+  } catch (e) { console.warn('[FF] config read failed, falling back to env:', e.message); }
+  const envKey = String(process.env.FIREFLIES_API_KEY || '').trim();
+  _ffKeyCache = dbKey ? { key: dbKey, source: 'settings', at: Date.now() }
+              : envKey ? { key: envKey, source: 'env', at: Date.now() }
+              : { key: '', source: 'none', at: Date.now() };
+  return _ffKeyCache;
+}
+
+// opts.key tests a key that is not saved yet; such calls leave the
+// last-error/last-ok record alone, since they say nothing about the live key.
+async function firefliesQuery(gql, variables, opts = {}) {
+  const trial = !!opts.key;
+  const key = trial ? opts.key : (await getFirefliesKey()).key;
+  const fail = (code, message) => {
+    const rec = { code, message: String(message || '').slice(0, 300), at: new Date().toISOString() };
+    if (trial) _ffLastTrialError = rec; else _ffLastError = rec;
+    console.error(`[FF] Fireflies ${trial ? 'key test' : 'call'} failed: ${code} ${message || ''}`);
+    return null;
+  };
+  if (!key) return fail('no_key', 'No Fireflies API key. Add it in Settings → Integrations → Fireflies.');
   const res = await fetch('https://api.fireflies.ai/graphql', {
     method: 'POST',
     headers: {
-      'Authorization': `Bearer ${process.env.FIREFLIES_API_KEY}`,
+      'Authorization': `Bearer ${key}`,
       'Content-Type': 'application/json'
     },
     body: JSON.stringify({ query: gql, variables }),
     signal: AbortSignal.timeout(12000)
   });
-  if (!res.ok) { console.error('Fireflies HTTP error:', res.status); return null; }
-  const data = await res.json();
-  if (data.errors) { console.error('Fireflies errors:', JSON.stringify(data.errors)); return null; }
+  let data = null;
+  try { data = await res.json(); } catch (_) {}
+  // Fireflies answers a bad key with HTTP 500 + errors[0].code 'auth_failed'.
+  const err = data && Array.isArray(data.errors) ? data.errors[0] : null;
+  if (!res.ok || err || !data) {
+    return fail((err && (err.code || (err.extensions && err.extensions.code))) || `http_${res.status}`,
+                (err && err.message) || `HTTP ${res.status}`);
+  }
+  if (!trial) { _ffLastOkAt = new Date().toISOString(); _ffLastError = null; }
   return data.data;
+}
+
+// Who the key belongs to + its newest meeting. Proves the key works and can
+// read transcripts. Returns { ok, account, latest } or { ok:false, code, message }.
+async function testFirefliesKey(key) {
+  const gql = `{ user { name email } transcripts(limit: 1) { title dateString } }`;
+  let data = null, threw = null;
+  _ffLastTrialError = null;
+  try { data = await firefliesQuery(gql, {}, key ? { key } : {}); } catch (e) { threw = e.message; }
+  if (data && data.user) {
+    const t = (data.transcripts || [])[0] || null;
+    return { ok: true, account: { name: data.user.name || null, email: data.user.email || null },
+             latest: t ? { title: t.title || null, date: t.dateString || null } : null };
+  }
+  if (threw) return { ok: false, code: 'network', message: `Could not reach Fireflies: ${threw}` };
+  const e = key ? _ffLastTrialError : _ffLastError;
+  if (e) return { ok: false, code: e.code, message: e.message };
+  return { ok: false, code: 'rejected', message: 'Fireflies did not accept this key.' };
 }
 
 // Used in search/list passes — NO sentences (would be enormous for 30-50 transcripts)
@@ -9105,6 +9170,101 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify({ saved: true }));
     } catch (e) {
       console.error('[PUT /api/admin/zoom-config]', e.message);
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: e.message }));
+    }
+    return;
+  }
+
+  // ── GET /api/admin/fireflies-config — key status. NEVER returns the key ───
+  // Every /api route is public, so only the last 4 characters go out.
+  if (req.method === 'GET' && urlPath === '/api/admin/fireflies-config') {
+    setCors(res);
+    try {
+      let row = null, tableMissing = false;
+      const r = await supabaseRequest('GET', '/rest/v1/fireflies_config?order=id.asc&limit=1');
+      if (r.status >= 400) tableMissing = true;
+      else row = (Array.isArray(r.body) ? r.body[0] : null) || null;
+      const dbKey  = String((row && row.api_key) || '').trim();
+      const envKey = String(process.env.FIREFLIES_API_KEY || '').trim();
+      const inUse  = dbKey ? 'settings' : envKey ? 'env' : 'none';
+      const tail   = k => (k ? k.slice(-4) : null);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        has_key:       !!dbKey,
+        key_last4:     tail(dbKey),
+        env_fallback:  !!envKey,
+        env_last4:     tail(envKey),
+        in_use:        inUse,
+        configured:    inUse !== 'none',
+        table_missing: tableMissing,
+        updated_at:    (row && row.updated_at) || null,
+        last_error:    _ffLastError,
+        last_ok_at:    _ffLastOkAt
+      }));
+    } catch (e) {
+      console.error('[GET /api/admin/fireflies-config]', e.message);
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: e.message }));
+    }
+    return;
+  }
+
+  // ── PUT /api/admin/fireflies-config — save the key (singleton) ────────────
+  // Body { api_key }. The key is tested against Fireflies first and only saved
+  // if Fireflies accepts it, so a typo can't knock out a working key.
+  // { api_key: '' , clear: true } removes the saved key (env fallback applies).
+  if (req.method === 'PUT' && urlPath === '/api/admin/fireflies-config') {
+    setCors(res);
+    try {
+      const body = await parseBody(req);
+      const clear = body.clear === true;
+      const key = typeof body.api_key === 'string' ? body.api_key.trim() : '';
+      if (!clear && (!key || /^[•*]+$/.test(key))) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Paste a Fireflies API key.' }));
+        return;
+      }
+      let test = null;
+      if (!clear) {
+        test = await testFirefliesKey(key);
+        if (!test.ok) {
+          res.writeHead(422, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ saved: false, error: `Fireflies rejected this key: ${test.message}`, code: test.code }));
+          return;
+        }
+      }
+      const patch = { api_key: clear ? '' : key, updated_at: new Date().toISOString() };
+      const existing = await supabaseRequest('GET', '/rest/v1/fireflies_config?order=id.asc&limit=1');
+      if (existing.status >= 400) throw new Error('fireflies_config table is missing — run the 20261209_fireflies_config migration.');
+      const row = Array.isArray(existing.body) ? existing.body[0] : null;
+      const w = row
+        ? await supabaseRequest('PATCH', `/rest/v1/fireflies_config?id=eq.${row.id}`, patch, { 'Prefer': 'return=minimal' })
+        : await supabaseRequest('POST', '/rest/v1/fireflies_config', patch, { 'Prefer': 'return=minimal' });
+      if (w.status >= 400) throw new Error(`save failed (HTTP ${w.status})`);
+      invalidateFirefliesKey();
+      if (!clear) { _ffLastError = null; _ffLastOkAt = new Date().toISOString(); }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ saved: true, cleared: clear, account: test ? test.account : null, latest: test ? test.latest : null }));
+    } catch (e) {
+      console.error('[PUT /api/admin/fireflies-config]', e.message);
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: e.message }));
+    }
+    return;
+  }
+
+  // ── GET /api/fireflies/test — check the key in use against Fireflies ──────
+  if (req.method === 'GET' && urlPath === '/api/fireflies/test') {
+    setCors(res);
+    try {
+      const k = await getFirefliesKey();
+      const t = k.key ? await testFirefliesKey(null)
+                      : { ok: false, code: 'no_key', message: 'No Fireflies API key saved.' };
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ...t, key_source: k.source }));
+    } catch (e) {
+      console.error('[GET /api/fireflies/test]', e.message);
       res.writeHead(500, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: e.message }));
     }
