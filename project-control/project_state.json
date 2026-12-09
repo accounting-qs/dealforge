@@ -92,6 +92,10 @@
   ],
   "recent_milestones": [
     {
+      "date": "2026-12-09",
+      "description": "Prospect Infos: 'Call used for this job' section at the top names the Fireflies/Zoom call the job was built from (linked, date, length, who picked it). Change call opens a picker (this prospect's calls ranked like New Job, title search, pasted Fireflies link); 'Use this call & rebuild job' (POST /api/jobs/:id/change-call) checks the call is readable, refuses while a step is running, then resets the job and reruns the full pipeline from extract. Cleared: brief, all step outputs, copy/number overrides, revealed leads. Kept: case-study pins/defaults, brand image/colour picks, TAM method (pre-escalation) and notes, research-keyword switch. GET /api/jobs/:id/call-candidates lists candidates. Prompted by a WebinarGeek link on CFN Media's Webinar Experience, which turned out to be the Gene Rosendale case-study recording, not a wrong call. Tested in-process with fake Supabase/Fireflies plus jsdom. Not yet deployed. Grokbot has no change-call tool yet."
+    },
+    {
       "date": "2026-12-07",
       "description": "Auto-jobs: held calls are flagged, never dropped (specs/auto_jobs.md §4, Held calls). First 3 live runs (Dec 4-6): 5 jobs made, all finished; one call stayed held as 'not marked showed' and would have dropped out of the 3-day window silently. Now: a call held as not_marked_showed gets its rep and company, and the rep is notified once (auto_job_held). Every held call is given up on the last run that sees it, with an auto_job_failed notice worded by reason. Each run sweeps held rows GHL's calendar query no longer returns and reads them by id: marked showed late → job made; deleted → skipped. Jobs dashboard has a 'Calls waiting' panel with a count badge (GET /api/auto-jobs/attention): held calls plus give-ups from the last 14 days with no job yet, WAITING / NO AUTO JOB badges, reason in plain words, Create job button; rep filter and search apply. Tested in-process with fake Supabase/GHL plus jsdom. Not yet deployed."
     },
