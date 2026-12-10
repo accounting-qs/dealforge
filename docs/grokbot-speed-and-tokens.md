@@ -35,7 +35,7 @@ Grokbot's own audit showed most of its usage came from steps, not from any one b
 - **`build_job`** finds or builds the job in one call (existing job, first-call appointment in GoHighLevel, recording, rep).
 - **`wait_for_job`** waits on the server and returns the links plus a QA list of what to fix, each with its `edit_fields` path. No polling, no re-reading, no browser check.
 - **`regenerate`** is one tool for every rerun.
-- **Lean tool list** per connector (Settings → Integrations → Tools: Lean): 8 tools, about 2K tokens per step instead of about 9K.
+- **Short guides** per connector (Settings → Integrations → Guides: Short): every tool stays available, but most get a one-line guide, with the full guide on request (`tool_help`). About 3,700 tokens per step instead of about 9,400.
 - **Compact answers**: no pretty-printing, about 25% smaller. `list_jobs` and `get_job` return less.
 - **Call log** with a 7-day summary in Settings, so the effect can be measured.
 
@@ -46,7 +46,7 @@ A normal job goes from 15 to 40 Grokbot steps to 3 to 5. The Grokbot prompt and 
 Every step Grokbot takes re-sends its system prompt, the tool list and the conversation so far, so the levers are:
 
 1. **Keep the start of every request identical** so prompt caching applies. xAI bills a repeated prompt prefix as cached input, at a lower rate; check their current pricing page for the size of the discount. Put the system prompt and tool list first, and anything that changes per request (dates, the prospect's name) after them.
-2. **Only load the tools Grokbot uses.** Set the connector to **Tools: Lean** in Deal Forge (since Dec 2026). That cuts the tool list from about 9K tokens to about 2K on every step.
+2. **Short tool guides.** Set the connector to **Guides: Short** in Deal Forge (since Dec 2026). Grokbot keeps every tool, and the tool list drops from about 9,400 tokens to about 3,700 on every step.
 3. **Read narrowly.** Use `get_editable_fields` with `sections`, not `get_job` with `include: ["leads", "brief"]`. One big read stays in the conversation and is paid for again on every later step.
 4. **Compaction rules.** Once a tool result has been used, keep only what matters: the job id, what changed, and the link. Start a fresh conversation per prospect rather than one running thread.
 5. **Let Deal Forge wait.** `wait_for_job` waits on the server and answers when the job is done. Don't poll `get_progress` or re-read the job; every check is a paid step.

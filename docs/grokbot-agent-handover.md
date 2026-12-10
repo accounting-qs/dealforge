@@ -14,7 +14,7 @@ From Gergo (Deal Forge developer), October 2026. Give this to the agent that run
   - When done it returns the links plus a QA check: `fix` (wrong in front of the prospect: em dashes, titles over 60 characters, placeholders, missing variants, no transcript) and `look` (few leads, no TAM, vague locations, no LTV, brief gaps, no rep). Each item has the `edit_fields` path that fixes it.
   - When the wait ends first, it returns `message_for_rep` and the time left; call it again.
 - **`regenerate { job_id, what, confirm }`** is one tool for `invite_copy`, `leads`, `tam`, `brand` and `everything`. Then `wait_for_job`.
-- **Lean tool list.** Set the connector to **Tools: Lean** in Settings → Integrations. Grokbot then sees 8 tools with short descriptions (about 2K tokens instead of 9K per step). Other tools still answer if called by name.
+- **Short guides.** Set the connector to **Guides: Short** in Settings → Integrations. Grokbot keeps every tool, but only the 8 used on a normal job carry a working guide; the rest get one line and their required arguments. `tool_help { names }` returns any tool's full guide, and a wrong call returns it in the error. About 3,700 tokens per step instead of 9,400.
 - **Smaller answers.** Tool answers are compact JSON. `list_jobs` searches the database (any job, not just the newest 100) and returns a short row per job. `get_job` no longer fetches the whole job list to find the rep.
 - **Fixed:** a number sent as `brief.metrics.ltv` (e.g. `48000`) is saved as `"$48,000"` and no longer breaks the ROI box; rates become `"30%"`. Generated invite copy and the deck's default lines no longer contain em dashes. Long location lists on the deck read "UK, Germany and 6 more locations".
 - **Call log.** Every agent call is logged (tool, job, bytes in and out, time, errors). Settings → Integrations → "What the agents used, last 7 days" shows the totals.
@@ -188,7 +188,7 @@ The older path (`prefetch_prospect`, then `create_job`, then `get_progress` chec
 
 ### Connector settings (for whoever configures Grokbot)
 - **Server:** `https://deal-forge-angel.onrender.com/mcp`, with the bearer token from Deal Forge → Settings → Integrations.
-- **Since Dec 2026: set the connector to Tools: Lean** in Settings → Integrations and drop `allowed_tools`. The list below is the older way to trim it.
+- **Since Dec 2026: set the connector to Guides: Short** in Settings → Integrations and drop `allowed_tools`. The list below is the older way to trim it.
 - **Suggested `allowed_tools`:** `list_jobs`, `get_job`, `get_progress`, `get_portal_links`, `list_sales_reps`, `list_case_studies`, `get_editable_fields`, `edit_fields`, `set_case_studies`, `tweak_webinar_deck`, `create_job`, `prefetch_prospect`, `extract_brief`, `regenerate_webinar_titles`, `start_or_continue_pipeline`, `rerun_apollo`, `rerun_tam`, `rescan_brand_colors`, `reveal_lead`.
   - This drops `set_overrides`, `update_brief`, `update_icp` and `assign_rep`, which `edit_fields` replaces; `get_job_status`, which `get_progress` replaces; and `worker_status` and `delete_job`.
   - It saves roughly 3–4k tokens on every step.

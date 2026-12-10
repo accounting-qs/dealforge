@@ -1598,10 +1598,11 @@ const TOOLS = [
 ];
 
 // ── Lean profile ─────────────────────────────────────────────────────────────
-// A connector set to "lean" in Settings → Integrations sees only these tools,
-// with these short descriptions. The full list is ~31 KB of JSON (~8K tokens)
-// and an agent re-sends it on every step; this is about a fifth of that. The
-// other tools still answer if called by name.
+// A connector set to "lean" in Settings → Integrations sees every tool, but
+// with short guides: the tools a normal job needs (this map) keep a working
+// description, the rest get one line (SHORT below), and tool_help returns any
+// tool's full guide. The full list is ~35 KB of JSON (~9K tokens) and an agent
+// re-sends it on every step. Gergo's rule: never take a tool away from the bot.
 const LEAN = {
   build_job: {},
   wait_for_job: {},
@@ -1641,13 +1642,97 @@ const LEAN = {
 };
 for (const t of TOOLS) if (LEAN[t.name]) Object.assign(t, { lean: true }, LEAN[t.name]);
 
+// The rest of the tools stay on the lean list too, with one line each and only
+// their required arguments. An agent can still call any of them; tool_help
+// returns the full guide, and a call with a wrong or missing argument gets the
+// full guide back in the error. Most of the ~35 KB a
+// full tools/list costs is those long descriptions, re-sent on every step.
+const SHORT = {
+  get_job_status:             'Raw status of each pipeline step, for debugging. wait_for_job is the normal way to follow a job.',
+  get_progress:               'Where a running job is, a sentence for the closer and the time left. wait_for_job does this and waits for you.',
+  get_portal_links:           'Every link for a job: prospect_url (safe for the prospect), editor_url (rep only), ROI calculator and calendar.',
+  list_sales_reps:            'Sales reps and their slugs (what build_job rep and edit_fields job.rep take).',
+  worker_status:              'Health of the pipeline worker. Check it if jobs sit in pending.',
+  create_job:                 'Create a job with full control over every input. build_job is the normal way: it reuses jobs and finds the call for you.',
+  assign_rep:                 'Set or clear the rep on a job. edit_fields job.rep does the same.',
+  update_brief:               'Older brief editor. edit_fields brief.<section>.<field> does the same in the same call as other edits.',
+  update_icp:                 'Older Apollo filter editor. edit_fields icp.<filter> does the same.',
+  set_overrides:              'Older rep override editor. edit_fields override.<key> does the same.',
+  tweak_webinar_deck:         'Rewrite deck slides from a plain-English instruction (spends Claude tokens). For exact wording use edit_fields deck.N.headline.',
+  set_case_studies:           'Choose which QS case studies a tab shows: ids from list_case_studies, "none" or "auto". edit_fields case_studies.<surface> does the same.',
+  start_or_continue_pipeline: 'Rebuild brand, host research, invite copy and the calendar page. Same as regenerate what "everything".',
+  rerun_apollo:               'Re-run the Apollo lead search with the current filters. Same as regenerate what "leads".',
+  rerun_tam:                  'Re-size the market (TAM). Same as regenerate what "tam".',
+  regenerate_webinar_titles:  'Rewrite the three invite variants. Same as regenerate what "invite_copy".',
+  rescan_brand_colors:        'Re-scrape the logo and colours from the website. Same as regenerate what "brand".',
+  reveal_lead:                'Reveal one lead\'s name, work email and company details (one Apollo credit; free if already revealed).',
+  prefetch_prospect:          'Manual intake step 1: look up a prospect in GoHighLevel and rank their call recordings. build_job does this for you.',
+  extract_brief:              'Manual intake step 2: build a brief from a chosen recording for review before create_job.',
+  delete_job:                 'Permanently delete a job. No undo; only if this connector is allowed to delete.'
+};
+
+/** Argument names, types, enums and nesting, without the prose. */
+function compactSchema(schema) {
+  if (!schema || typeof schema !== 'object') return schema;
+  const out = {};
+  if (schema.type) out.type = schema.type;
+  if (schema.enum) out.enum = schema.enum;
+  if (schema.required) out.required = schema.required;
+  if (schema.items) out.items = compactSchema(schema.items);
+  if (schema.properties) {
+    out.properties = {};
+    for (const [k, v] of Object.entries(schema.properties)) out.properties[k] = compactSchema(v);
+  }
+  return out;
+}
+
+for (const t of TOOLS) {
+  if (t.lean) continue;
+  t.leanDescription = SHORT[t.name] || String(t.description).split(/(?<=\.)\s/)[0];
+  // Only the required arguments; the optional ones come from tool_help (or back
+  // in the error if a call gets them wrong).
+  const full = compactSchema(t.inputSchema) || { type: 'object' };
+  const req = full.required || [];
+  t.leanInputSchema = { type: 'object', required: req.length ? req : undefined,
+    properties: Object.fromEntries(req.filter(k => full.properties && full.properties[k]).map(k => [k, full.properties[k]])),
+    additionalProperties: true };
+}
+
+// Full guide on demand. Listed on every profile; on lean it is how an agent
+// reads the long description of a tool it rarely uses.
+TOOLS.push({
+  name: 'tool_help',
+  title: 'Full guide for a tool',
+  description: 'The full description and arguments of one or more tools. Use it before a tool you have not used in this conversation, when its one-line summary is not enough.',
+  lean: true,
+  annotations: { readOnlyHint: true, openWorldHint: false },
+  inputSchema: {
+    type: 'object', required: ['names'],
+    properties: { names: { type: 'array', items: { type: 'string' }, description: 'Tool names.' } }
+  },
+  async run(args) {
+    const names = Array.isArray(args.names) ? args.names : [];
+    if (!names.length) throw new ToolError('INVALID_ARGUMENT', 'names must list at least one tool.');
+    return okResult({ tools: names.map(n => {
+      const t = TOOLS_BY_NAME.get(String(n));
+      return t ? fullGuide(t) : { name: n, error: 'No such tool.' };
+    }) });
+  }
+});
+
+function fullGuide(t) {
+  return { name: t.name, description: t.description, inputSchema: t.inputSchema,
+           needs_confirm: !!(t.inputSchema && (t.inputSchema.required || []).includes('confirm')) || undefined };
+}
+
 const LEAN_INSTRUCTIONS =
   'Deal Forge builds a prospect\'s sales assets after their first call. For a prospect: build_job with their ' +
   'email (it reuses the job the nightly run made, or builds one), then wait_for_job, which waits on the server ' +
   'and returns the links and a QA list. If "fix" has items, correct them with ONE edit_fields call. Send the ' +
   'closer prospect_url (safe for the prospect) or editor_url (rep only). Don\'t poll, re-read the job or open ' +
   'the page in a browser: wait_for_job already checked it. After a tool answer, keep only the job id, what ' +
-  'changed and the links. Tools that spend credits need confirm:true.';
+  'changed and the links. Tools that spend credits need confirm:true. Every other tool is listed with a ' +
+  'one-line summary; call tool_help with its name for the full guide before using one you are unsure of.';
 
 // Poll interval inside wait_for_job: loopback calls, so cheap; no model step.
 const WAIT_POLL_MS = 5000;
@@ -1710,7 +1795,11 @@ async function callTool(name, rawArgs, cfg) {
   } catch (e) {
     const code = e instanceof ToolError ? e.code : 'INTERNAL_ERROR';
     if (!(e instanceof ToolError)) console.error(`[mcp] tool ${name} threw:`, e);
-    result = failResult(code, e.message);
+    // On lean the agent only saw a one-line summary, so a wrong call gets the
+    // full guide back: it can fix the call without a separate tool_help step.
+    const help = code === 'INVALID_ARGUMENT' && cfg && cfg.toolProfile === 'lean' && tool.leanDescription !== undefined
+      ? { help: fullGuide(tool) } : undefined;
+    result = failResult(code, e.message, help);
     outcome = { ok: false, code };
   }
   const ms = Date.now() - started;
@@ -1748,11 +1837,12 @@ function logCall(cfg, row) {
 /** The tools a connector sees, shaped for tools/list. */
 function listedTools(profile) {
   const lean = profile === 'lean';
-  return TOOLS.filter(t => !lean || t.lean).map(t => ({
+  return TOOLS.map(t => ({
     name: t.name, title: t.title,
     description: lean && t.leanDescription ? t.leanDescription : t.description,
     inputSchema: lean && t.leanInputSchema ? t.leanInputSchema : t.inputSchema,
-    annotations: t.annotations
+    // xAI shows no approval prompt, so on lean only the destructive flag is kept.
+    annotations: lean ? (t.annotations && t.annotations.destructiveHint ? { destructiveHint: true } : undefined) : t.annotations
   }));
 }
 

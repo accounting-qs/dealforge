@@ -570,8 +570,8 @@ h1{font-size:28px;font-weight:700;letter-spacing:-0.025em;color:#fff;margin:0 0 
             <p style="margin:12px 0 0;">
               Anything that spends Apollo credits or Claude tokens, or throws away existing output, makes the agent
               pass <code>confirm: true</code> first — xAI has no approval prompt of its own, so that check lives here.
-              Set <strong style="color:#e4e4e7;">Tools</strong> to <strong style="color:#e4e4e7;">Lean</strong> on a connector to show its agent only the 8 tools a job needs.
-              That cuts the tokens it spends on every step.
+              Set <strong style="color:#e4e4e7;">Guides</strong> to <strong style="color:#e4e4e7;">Short</strong> on a connector: its agent keeps every tool, but reads a one-line guide for each
+              and asks for the full guide only when it uses a tool. That cuts the tokens it spends on every step.
             </p>
           </div>
         </div>
@@ -2121,7 +2121,6 @@ function cbSaveConfig(field) {
 // open so Copy / Copy full config can use it, and is dropped after that.
 var _mcpEndpoint = '';
 var _mcpToken = null;
-var _mcpToolCounts = { lean: 0, full: 0 };
 
 function mcpClientConfigText() {
   return JSON.stringify({
@@ -2207,12 +2206,12 @@ function mcpRenderList(connectors, envOverride) {
               ' onchange="mcpToggle(' + c.id + ', \'allow_delete\', this.checked)"' +
               ' style="width:14px;height:14px;accent-color:#f87171;cursor:pointer;"> Can delete jobs</label>' +
           '<label style="display:flex;align-items:center;gap:6px;font-size:12px;color:#a1a1aa;"' +
-              (c.tool_profile_supported ? ' title="Lean shows the agent only the tools it needs to build, check and edit a job, with short descriptions. It uses far fewer tokens on every step."'
-                                        : ' title="Needs a database update first (migration 20261210_mcp_usage.sql)."') + '>Tools ' +
+              (c.tool_profile_supported ? ' title="Short: the agent keeps every tool but gets a one-line guide for each, and the full guide only when it asks or gets a call wrong. About half the tokens on every step. Full: every guide in full, every step."'
+                                        : ' title="Needs a database update first (migration 20261210_mcp_usage.sql)."') + '>Guides ' +
             '<select onchange="mcpPatch(' + c.id + ', { tool_profile: this.value }, \'Tool list updated\')"' + (c.tool_profile_supported ? '' : ' disabled') +
               ' style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.12);border-radius:6px;color:#e4e4e7;font-size:12px;padding:3px 6px;font-family:inherit;">' +
-              '<option value="lean"' + (c.tool_profile === 'lean' ? ' selected' : '') + '>Lean (' + _mcpToolCounts.lean + ')</option>' +
-              '<option value="full"' + (c.tool_profile !== 'lean' ? ' selected' : '') + '>Full (' + _mcpToolCounts.full + ')</option>' +
+              '<option value="lean"' + (c.tool_profile === 'lean' ? ' selected' : '') + '>Short</option>' +
+              '<option value="full"' + (c.tool_profile !== 'lean' ? ' selected' : '') + '>Full</option>' +
             '</select></label>' +
           '<span style="flex:1;"></span>' +
           '<button class="cb-add-btn" style="background:rgba(255,255,255,0.06);font-size:11px;padding:5px 10px;" onclick="mcpRename(' + c.id + ', \'' + esc(c.name).replace(/'/g, "\\'") + '\')">Rename</button>' +
@@ -2241,7 +2240,6 @@ async function mcpLoadConfig() {
     chip.style.color = live ? '#34b433' : '#71717a';
 
     document.getElementById('mcp-tool-count').textContent = '(' + (d.tool_count || 0) + ' tools)';
-    _mcpToolCounts = { full: (d.tools || []).length, lean: (d.tools || []).filter(function(t){ return t.lean; }).length };
     mcpRenderList(d.connectors || [], !!d.env_override);
 
     var tools = d.tools || [];
@@ -2251,7 +2249,7 @@ async function mcpLoadConfig() {
           return '<div style="background:rgba(255,255,255,0.025);border:1px solid rgba(255,255,255,0.07);border-radius:8px;padding:8px 10px;">' +
             '<code style="font-size:11px;color:#e4e4e7;">' + esc(t.name) + '</code>' +
             (t.gated ? '<span style="font-size:9px;font-weight:700;color:#fbbf24;margin-left:6px;">NEEDS CONFIRM</span>' : '') +
-            (t.lean ? '<span style="font-size:9px;font-weight:700;color:#34b433;margin-left:6px;">LEAN</span>' : '') +
+            (t.lean ? '<span style="font-size:9px;font-weight:700;color:#34b433;margin-left:6px;" title="Used on a normal job: keeps a working guide on Short">CORE</span>' : '') +
             '<div style="font-size:11px;color:#71717a;margin-top:2px;">' + esc(t.title || '') + '</div>' +
           '</div>';
         }).join('') + '</div>'
