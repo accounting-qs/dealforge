@@ -570,7 +570,8 @@ h1{font-size:28px;font-weight:700;letter-spacing:-0.025em;color:#fff;margin:0 0 
             <p style="margin:12px 0 0;">
               Anything that spends Apollo credits or Claude tokens, or throws away existing output, makes the agent
               pass <code>confirm: true</code> first — xAI has no approval prompt of its own, so that check lives here.
-              You can also restrict an agent to specific tools with <code>allowed_tools</code>.
+              Set <strong style="color:#e4e4e7;">Tools</strong> to <strong style="color:#e4e4e7;">Lean</strong> on a connector to show its agent only the 8 tools a job needs.
+              That cuts the tokens it spends on every step.
             </p>
           </div>
         </div>
@@ -578,6 +579,11 @@ h1{font-size:28px;font-weight:700;letter-spacing:-0.025em;color:#fff;margin:0 0 
         <div style="margin-top:12px;">
           <a href="#" onclick="var g=document.getElementById('mcp-tools');g.style.display=(g.style.display==='block'?'none':'block');return false;" style="color:#34b433;font-size:12px;">What a connected agent can do <span id="mcp-tool-count"></span> ▾</a>
           <div id="mcp-tools" style="display:none;margin-top:12px;"></div>
+        </div>
+
+        <div style="margin-top:12px;">
+          <a href="#" onclick="mcpToggleUsage();return false;" style="color:#34b433;font-size:12px;">What the agents used, last 7 days ▾</a>
+          <div id="mcp-usage" style="display:none;margin-top:12px;font-size:12px;color:#a1a1aa;"></div>
         </div>
       </div>
     </div>
@@ -2115,6 +2121,7 @@ function cbSaveConfig(field) {
 // open so Copy / Copy full config can use it, and is dropped after that.
 var _mcpEndpoint = '';
 var _mcpToken = null;
+var _mcpToolCounts = { lean: 0, full: 0 };
 
 function mcpClientConfigText() {
   return JSON.stringify({
@@ -2199,6 +2206,14 @@ function mcpRenderList(connectors, envOverride) {
             '<input type="checkbox" ' + (c.allow_delete ? 'checked' : '') +
               ' onchange="mcpToggle(' + c.id + ', \'allow_delete\', this.checked)"' +
               ' style="width:14px;height:14px;accent-color:#f87171;cursor:pointer;"> Can delete jobs</label>' +
+          '<label style="display:flex;align-items:center;gap:6px;font-size:12px;color:#a1a1aa;"' +
+              (c.tool_profile_supported ? ' title="Lean shows the agent only the tools it needs to build, check and edit a job, with short descriptions. It uses far fewer tokens on every step."'
+                                        : ' title="Needs a database update first (migration 20261210_mcp_usage.sql)."') + '>Tools ' +
+            '<select onchange="mcpPatch(' + c.id + ', { tool_profile: this.value }, \'Tool list updated\')"' + (c.tool_profile_supported ? '' : ' disabled') +
+              ' style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.12);border-radius:6px;color:#e4e4e7;font-size:12px;padding:3px 6px;font-family:inherit;">' +
+              '<option value="lean"' + (c.tool_profile === 'lean' ? ' selected' : '') + '>Lean (' + _mcpToolCounts.lean + ')</option>' +
+              '<option value="full"' + (c.tool_profile !== 'lean' ? ' selected' : '') + '>Full (' + _mcpToolCounts.full + ')</option>' +
+            '</select></label>' +
           '<span style="flex:1;"></span>' +
           '<button class="cb-add-btn" style="background:rgba(255,255,255,0.06);font-size:11px;padding:5px 10px;" onclick="mcpRename(' + c.id + ', \'' + esc(c.name).replace(/'/g, "\\'") + '\')">Rename</button>' +
           '<button class="cb-add-btn" style="background:rgba(255,255,255,0.06);font-size:11px;padding:5px 10px;" onclick="mcpRotate(' + c.id + ', \'' + esc(c.name).replace(/'/g, "\\'") + '\')">Regenerate token</button>' +
@@ -2226,6 +2241,7 @@ async function mcpLoadConfig() {
     chip.style.color = live ? '#34b433' : '#71717a';
 
     document.getElementById('mcp-tool-count').textContent = '(' + (d.tool_count || 0) + ' tools)';
+    _mcpToolCounts = { full: (d.tools || []).length, lean: (d.tools || []).filter(function(t){ return t.lean; }).length };
     mcpRenderList(d.connectors || [], !!d.env_override);
 
     var tools = d.tools || [];
@@ -2235,6 +2251,7 @@ async function mcpLoadConfig() {
           return '<div style="background:rgba(255,255,255,0.025);border:1px solid rgba(255,255,255,0.07);border-radius:8px;padding:8px 10px;">' +
             '<code style="font-size:11px;color:#e4e4e7;">' + esc(t.name) + '</code>' +
             (t.gated ? '<span style="font-size:9px;font-weight:700;color:#fbbf24;margin-left:6px;">NEEDS CONFIRM</span>' : '') +
+            (t.lean ? '<span style="font-size:9px;font-weight:700;color:#34b433;margin-left:6px;">LEAN</span>' : '') +
             '<div style="font-size:11px;color:#71717a;margin-top:2px;">' + esc(t.title || '') + '</div>' +
           '</div>';
         }).join('') + '</div>'
@@ -2323,6 +2340,50 @@ async function mcpRemove(id, name) {
     await mcpLoadConfig();
   } catch (e) {
     showToast('Remove failed: ' + e.message);
+  }
+}
+
+function mcpToggleUsage() {
+  var box = document.getElementById('mcp-usage');
+  var open = box.style.display !== 'block';
+  box.style.display = open ? 'block' : 'none';
+  if (open) mcpLoadUsage();
+}
+
+// Calls and bytes per tool from the MCP call log. "KB sent back" is what lands in
+// the agent's context, so it is the number that drives its token bill.
+async function mcpLoadUsage() {
+  var box = document.getElementById('mcp-usage');
+  box.innerHTML = '<span style="color:#71717a;">Loading…</span>';
+  try {
+    var r = await fetch('/api/admin/mcp-usage?days=7');
+    var d = await r.json();
+    if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    if (!d.available) { box.innerHTML = '<span style="color:#71717a;">' + esc(d.note || 'No usage log yet.') + '</span>'; return; }
+    var t = d.totals || {};
+    if (!t.tool_calls) { box.innerHTML = '<span style="color:#71717a;">No agent calls in the last 7 days.</span>'; return; }
+    var row = function (cells, head) {
+      return '<tr>' + cells.map(function (c, i) {
+        return '<' + (head ? 'th' : 'td') + ' style="text-align:' + (i ? 'right' : 'left') + ';padding:4px 8px;' +
+          (head ? 'font-weight:600;color:#71717a;font-size:11px;' : 'color:#e4e4e7;') + 'border-bottom:1px solid rgba(255,255,255,0.06);">' + c + '</' + (head ? 'th' : 'td') + '>';
+      }).join('') + '</tr>';
+    };
+    var table = function (title, list) {
+      return '<div style="font-size:11px;font-weight:600;color:#a1a1aa;margin:14px 0 4px;">' + title + '</div>' +
+        '<table style="width:100%;border-collapse:collapse;font-size:12px;">' +
+        row(['', 'Calls', 'KB sent back', 'Per call', 'Errors'], true) +
+        (list || []).slice(0, 12).map(function (x) {
+          return row(['<code style="font-size:11px;">' + esc(x.key) + '</code>', x.calls, x.result_kb, x.avg_result_kb + ' KB', x.errors || '']);
+        }).join('') + '</table>';
+    };
+    box.innerHTML =
+      '<div style="color:#e4e4e7;">' + t.tool_calls + ' tool calls on ' + t.jobs_touched + ' jobs · ' + t.result_kb + ' KB sent back' +
+        (t.median_calls_per_job != null ? ' · typically ' + t.median_calls_per_job + ' calls per job' : '') +
+        (t.errors ? ' · ' + t.errors + ' errors' : '') + '</div>' +
+      table('By agent', d.by_connector) +
+      table('By tool', d.by_tool);
+  } catch (e) {
+    box.innerHTML = '<span style="color:#f87171;">Could not load usage: ' + esc(e.message) + '</span>';
   }
 }
 

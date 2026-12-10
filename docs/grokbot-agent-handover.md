@@ -4,6 +4,23 @@ From Gergo (Deal Forge developer), October 2026. Give this to the agent that run
 
 **Live status.** Everything here is **live since Oct 13, 2026** (Deal Forge commit `091e202`), including the slide fix. If `tools/list` on the Deal Forge MCP server doesn't show `get_progress`, `get_editable_fields`, `edit_fields`, `set_case_studies` and `tweak_webinar_deck`, reconnect the MCP connector so Grokbot reloads the tool list.
 
+**December 2026 update: build, wait, fix.** Deal Forge now does the lookup, the waiting and the checking itself, so a normal job takes Grokbot 3 to 5 calls instead of 15 to 40. Live once the Dec 2026 release is deployed and the `20261210_mcp_usage.sql` migration is applied.
+
+- **`build_job { email, rep?, transcript_id?, brief?, force_new? }`** replaces prefetch_prospect + create_job.
+  - It reuses the job the nightly run already made for that email (made in the last 21 days, or after their first call).
+  - Otherwise it finds the prospect's first-call appointment in GoHighLevel, picks the recording of that meeting, works out the rep (call owner, then opportunity owner, then contact owner) and builds a V2 job.
+  - If no appointment matches, it uses the best-looking recording and returns `other_calls` so the closer can say if it's the wrong one.
+- **`wait_for_job { job_id, max_wait_seconds? }`** replaces polling `get_progress`. It waits on the server (45 s by default, up to 110) and answers as soon as the job is done.
+  - When done it returns the links plus a QA check: `fix` (wrong in front of the prospect: em dashes, titles over 60 characters, placeholders, missing variants, no transcript) and `look` (few leads, no TAM, vague locations, no LTV, brief gaps, no rep). Each item has the `edit_fields` path that fixes it.
+  - When the wait ends first, it returns `message_for_rep` and the time left; call it again.
+- **`regenerate { job_id, what, confirm }`** is one tool for `invite_copy`, `leads`, `tam`, `brand` and `everything`. Then `wait_for_job`.
+- **Lean tool list.** Set the connector to **Tools: Lean** in Settings → Integrations. Grokbot then sees 8 tools with short descriptions (about 2K tokens instead of 9K per step). Other tools still answer if called by name.
+- **Smaller answers.** Tool answers are compact JSON. `list_jobs` searches the database (any job, not just the newest 100) and returns a short row per job. `get_job` no longer fetches the whole job list to find the rep.
+- **Fixed:** a number sent as `brief.metrics.ltv` (e.g. `48000`) is saved as `"$48,000"` and no longer breaks the ROI box; rates become `"30%"`. Generated invite copy and the deck's default lines no longer contain em dashes. Long location lists on the deck read "UK, Germany and 6 more locations".
+- **Call log.** Every agent call is logged (tool, job, bytes in and out, time, errors). Settings → Integrations → "What the agents used, last 7 days" shows the totals.
+
+The skill text and Wingman handoff for Grokbot are in `docs/grokbot-handoff-skill.md`.
+
 ---
 
 ## 1. What the closers asked for
@@ -113,11 +130,13 @@ Response shape: `{ "ok": true, "data": … }` or `{ "ok": false, "error": { "cod
 
 ## 4. Playbooks
 
-**Create a Deal Forge for a prospect**
-1. `prefetch_prospect { email, confirm: true }`. Pick the Business Evaluation / Call 1 transcript and note the rep it resolved.
-2. `create_job { email, transcript_id, transcript_source, rep_name, portal_version: "v2" }`
-3. Call `get_progress` straight away and send the rep its `message_for_rep`, so they know the time to expect from the start. Then follow "Keep the closer posted" below until `state` is `done` or `done_with_issues`.
-4. `get_portal_links`. Send `prospect_url` to the customer. `editor_url` is for the closer only; never send it to a prospect.
+**Create a Deal Forge for a prospect** (since Dec 2026)
+1. `build_job { email }`. Tell the closer it has started; a new build takes about 2 minutes, a reused job is instant.
+2. `wait_for_job { job_id }`. If it returns `state: "running"`, send `message_for_rep` and call it again.
+3. When done, fix every `fix` item in one `edit_fields` call. Mention the `look` items to the closer.
+4. Send `prospect_url` to the customer. `editor_url` is for the closer only; never send it to a prospect.
+
+The older path (`prefetch_prospect`, then `create_job`, then `get_progress` checks) still works.
 
 **Keep the closer posted** (any time something runs in the background)
 1. Right after you start it, call `get_progress` and send `message_for_rep`. Example: "Acme Supply Chain: Reading the call transcript. 0 of 8 steps done, about 6 min left."
@@ -169,6 +188,7 @@ Response shape: `{ "ok": true, "data": … }` or `{ "ok": false, "error": { "cod
 
 ### Connector settings (for whoever configures Grokbot)
 - **Server:** `https://deal-forge-angel.onrender.com/mcp`, with the bearer token from Deal Forge → Settings → Integrations.
+- **Since Dec 2026: set the connector to Tools: Lean** in Settings → Integrations and drop `allowed_tools`. The list below is the older way to trim it.
 - **Suggested `allowed_tools`:** `list_jobs`, `get_job`, `get_progress`, `get_portal_links`, `list_sales_reps`, `list_case_studies`, `get_editable_fields`, `edit_fields`, `set_case_studies`, `tweak_webinar_deck`, `create_job`, `prefetch_prospect`, `extract_brief`, `regenerate_webinar_titles`, `start_or_continue_pipeline`, `rerun_apollo`, `rerun_tam`, `rescan_brand_colors`, `reveal_lead`.
   - This drops `set_overrides`, `update_brief`, `update_icp` and `assign_rep`, which `edit_fields` replaces; `get_job_status`, which `get_progress` replaces; and `worker_status` and `delete_job`.
   - It saves roughly 3–4k tokens on every step.

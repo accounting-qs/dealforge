@@ -5632,8 +5632,9 @@ function runPersonalization(session) {
     // ── Pre-fill ROI inputs ──────────────────────────────────────────────────
     // Parse LTV: "$48,000" or "48000" or "$48K"
     function parseDollar(str) {
-      if (!str) return null;
-      const s = str.replace(/[$,\s]/g, '');
+      if (str == null || str === '') return null;
+      if (typeof str === 'number') return Number.isFinite(str) ? Math.round(str) : null;
+      const s = String(str).replace(/[$,\s]/g, '');
       const m = s.match(/^(\d+(?:\.\d+)?)(k|m)?$/i);
       if (!m) return null;
       let n = parseFloat(m[1]);

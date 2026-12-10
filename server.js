@@ -382,13 +382,78 @@ function mintMcpToken() {
   };
 }
 
+// ── MCP call log (sales_assets.mcp_calls) ────────────────────────────────────
+// One row per MCP call: which bot, which tool, which job, how long, and how many
+// bytes went in and out. Bytes out land in the bot's context on every later
+// step, so they are the number to watch when Grokbot's usage climbs. Writes are
+// fire-and-forget and never slow or fail a call. Until the migration
+// (20261210_mcp_usage.sql) is applied the insert fails; we then stop trying for
+// 10 minutes instead of logging a warning per call.
+let _mcpLogPausedUntil = 0;
+let _mcpLogLastPrune = 0;
+const MCP_LOG_KEEP_DAYS = 90;
+function logMcpCall(row) {
+  if (!USE_SUPABASE || Date.now() < _mcpLogPausedUntil) return;
+  supabaseRequest('POST', '/rest/v1/mcp_calls', row, { 'Prefer': 'return=minimal' })
+    .then(r => {
+      if (r.status >= 400) {
+        _mcpLogPausedUntil = Date.now() + 10 * 60 * 1000;
+        console.warn(`[mcp] call log unavailable (${r.status}); is migration 20261210_mcp_usage.sql applied? Retrying in 10 min.`);
+      }
+    })
+    .catch(e => { _mcpLogPausedUntil = Date.now() + 10 * 60 * 1000; console.warn('[mcp] call log write failed:', e.message); });
+  // Prune at most once a day.
+  if (Date.now() - _mcpLogLastPrune > 24 * 3600 * 1000) {
+    _mcpLogLastPrune = Date.now();
+    const cutoff = new Date(Date.now() - MCP_LOG_KEEP_DAYS * 24 * 3600 * 1000).toISOString();
+    supabaseRequest('DELETE', `/rest/v1/mcp_calls?created_at=lt.${encodeURIComponent(cutoff)}`, null, { 'Prefer': 'return=minimal' })
+      .catch(() => {});
+  }
+}
+
+/** Totals for GET /api/admin/mcp-usage. Pure, so it can be tested on its own. */
+function summariseMcpCalls(rows) {
+  const calls = rows.filter(x => x.method === 'tools/call');
+  const kb = n => Math.round((n || 0) / 102.4) / 10;
+  const group = (list, keyOf) => {
+    const m = new Map();
+    for (const x of list) {
+      const k = keyOf(x) || '-';
+      const g = m.get(k) || { calls: 0, errors: 0, result_bytes: 0, ms: 0 };
+      g.calls++; if (!x.ok) g.errors++; g.result_bytes += x.result_bytes || 0; g.ms += x.duration_ms || 0;
+      m.set(k, g);
+    }
+    return [...m.entries()].map(([k, g]) => ({
+      key: k, calls: g.calls, errors: g.errors,
+      result_kb: kb(g.result_bytes), avg_result_kb: kb(g.result_bytes / g.calls), avg_ms: Math.round(g.ms / g.calls)
+    })).sort((a, b) => b.calls - a.calls);
+  };
+  const perJob = group(calls.filter(x => x.job_id), x => x.job_id);
+  const counts = perJob.map(j => j.calls).sort((a, b) => a - b);
+  const median = counts.length ? counts[Math.floor(counts.length / 2)] : null;
+  return {
+    totals: {
+      tool_calls: calls.length,
+      tool_lists: rows.filter(x => x.method === 'tools/list').length,
+      errors: calls.filter(x => !x.ok).length,
+      result_kb: kb(calls.reduce((s, x) => s + (x.result_bytes || 0), 0)),
+      jobs_touched: perJob.length,
+      median_calls_per_job: median
+    },
+    by_tool: group(calls, x => x.tool),
+    by_connector: group(calls, x => `${x.connector_name || '-'} (${x.tool_profile || 'full'})`),
+    busiest_jobs: perJob.slice(0, 10)
+  };
+}
+
 // Let the MCP module read the connectors without importing anything from here.
 mcp.configure({
   loadConfig: listMcpConnectors,
   touchLastUsed: async (id) => {
     await supabaseRequest('PATCH', `/rest/v1/mcp_connectors?id=eq.${encodeURIComponent(id)}`,
       { last_used_at: new Date().toISOString() }, { 'Prefer': 'return=minimal' });
-  }
+  },
+  logCall: logMcpCall
 });
 
 /** Strips the hash before anything reaches the browser. */
@@ -399,6 +464,9 @@ function publicConnector(row) {
     token_prefix: row.token_prefix || '',
     enabled:      !!row.enabled,
     allow_delete: !!row.allow_delete,
+    // Absent until migration 20261210_mcp_usage.sql — every connector was 'full'.
+    tool_profile: row.tool_profile === 'lean' ? 'lean' : 'full',
+    tool_profile_supported: Object.prototype.hasOwnProperty.call(row, 'tool_profile'),
     last_used_at: row.last_used_at || null,
     rotated_at:   row.rotated_at || null,
     created_at:   row.created_at || null
@@ -1121,7 +1189,15 @@ async function applyFieldChanges(jobId, changes) {
     }
 
     if (parts[0] === 'brief' && parts.length >= 3 && BRIEF_SECTIONS.includes(parts[1])) {
-      const v = (typeof value === 'string' && value.trim() === '') ? null : value;
+      let v = (typeof value === 'string' && value.trim() === '') ? null : value;
+      // The brief's metrics are text ("$48,000/year", "35%"): the extractor writes
+      // them that way and the portal reads them as text. A bare number from an
+      // agent (48000) broke the portal's Year 1 revenue box, so store it as text.
+      if (parts[1] === 'metrics' && typeof v === 'number' && Number.isFinite(v)) {
+        v = parts[2] === 'ltv' ? `$${Math.round(v).toLocaleString('en-US')}`
+          : /_rate$/.test(parts[2]) ? `${v > 0 && v <= 1 ? Math.round(v * 100) : v}%`
+          : String(v);
+      }
       _setPath(data, parts.slice(1), v);
       touched.add('brief');
       applied.push({ path: rawPath, value: v }); continue;
@@ -1158,12 +1234,12 @@ async function applyFieldChanges(jobId, changes) {
 
   // What the change does NOT do by itself, so the caller can decide to spend.
   const next = [];
-  if (icpChanged) next.push('Apollo filters changed: rerun_apollo refreshes the lead list and TAM (spends Apollo credits).');
-  if (touched.has('tam_method')) next.push('TAM method changed: rerun_tam recomputes the headline TAM.');
-  if (touched.has('tam_notes')) next.push('TAM notes saved: rerun_tam with tam_method "research" uses them.');
-  if (touched.has('use_research_filters')) next.push('Research keywords setting changed: rerun_apollo refreshes the lead list with it (spends Apollo credits).');
-  if (touched.has('brief')) next.push('Brief changed: copy already generated from it is not rewritten — regenerate_webinar_titles for new invite copy, or start_or_continue_pipeline to rebuild everything.');
-  if (columns.prospect_website || columns.prospect_linkedin_url) next.push('Website/LinkedIn changed: start_or_continue_pipeline rebuilds brand and host research from them.');
+  if (icpChanged) next.push('Apollo filters changed: regenerate what "leads" (rerun_apollo) refreshes the lead list and TAM (spends Apollo credits).');
+  if (touched.has('tam_method')) next.push('TAM method changed: regenerate what "tam" (rerun_tam) recomputes the headline TAM.');
+  if (touched.has('tam_notes')) next.push('TAM notes saved: regenerate what "tam" (rerun_tam) with tam_method "research" uses them.');
+  if (touched.has('use_research_filters')) next.push('Research keywords setting changed: regenerate what "leads" (rerun_apollo) refreshes the lead list with it (spends Apollo credits).');
+  if (touched.has('brief')) next.push('Brief changed: copy already generated from it is not rewritten. Regenerate what "invite_copy" for new invite copy, or "everything" to rebuild it all.');
+  if (columns.prospect_website || columns.prospect_linkedin_url) next.push('Website/LinkedIn changed: regenerate what "everything" (start_or_continue_pipeline) rebuilds brand and host research from them.');
 
   console.log(`[fields] job=${jobId} applied=${applied.map(a => a.path).join(',')} rejected=${rejected.length}`);
   return { ok: true, applied, rejected, before, next };
@@ -1505,6 +1581,198 @@ async function jobProgress(job, tasks) {
   };
 }
 
+// ── Grokbot one-call build + QA ──────────────────────────────────────────────
+// Grokbot used to build a job in 12-22 tool calls: look up the prospect, poll,
+// create, poll, re-read, open the live page in a browser to check it, edit,
+// check again. Every call re-sends the whole chat, so that loop was most of its
+// token bill. These two functions move the work here:
+//   resolveJobCall — finds an existing job for the prospect, or the Call 1 to
+//                    build one from (GHL first-call appointment → the transcript
+//                    of that meeting), plus the rep. POST /api/jobs/resolve-call.
+//   jobQaReport    — what a closer checks before sending the link, as data:
+//                    things to fix and things to look at. GET /api/jobs/:id/qa.
+
+const JOB_REUSE_DAYS = 21;   // with no known first call, a job this recent is "the" job
+const QA_EM_DASH_RE = /—/;
+
+async function resolveJobCall(email, { transcriptId = null, transcriptSource = 'fireflies', forceNew = false } = {}) {
+  const out = {
+    email, existing_job: null, other_jobs: [], contact: null, rep_slug: null, rep_from: null,
+    first_call: null, transcript: null, transcript_pick: null, alternatives: [], notes: []
+  };
+
+  const jr = await supabaseRequest('GET',
+    `/rest/v1/jobs?prospect_email=eq.${encodeURIComponent(email)}&select=id,status,created_at,rep_name&order=created_at.desc&limit=5`);
+  const jobs = jr.status < 400 && Array.isArray(jr.body) ? jr.body : [];
+
+  // GHL: the contact, then their most recent first-call appointment that has happened.
+  let contact = null, first = null, tz = AUTO_JOBS_TZ_FALLBACK;
+  try { contact = await lookupGHLContact(email); } catch (e) { out.notes.push(`GHL contact lookup failed: ${e.message}`); }
+  if (contact) out.contact = { name: contact.name || null, company: contact.company || null, website: contact.website || null };
+  if (contact && contact.id) {
+    try {
+      const settings = await getAutoJobsSettings();
+      tz = (settings.meta && settings.meta.timezone) || tz;
+      const cals = new Set(settings.calendar_ids || []);
+      const evs = (((await ghlGet(`/contacts/${encodeURIComponent(contact.id)}/appointments`)) || {}).events) || [];
+      const st = e => String(e.appointmentStatus || e.appoinmentStatus || '').toLowerCase();
+      const past = evs.filter(e => cals.has(e.calendarId) && Date.parse(e.startTime) < Date.now() &&
+                                   !['cancelled', 'invalid', 'noshow'].includes(st(e)));
+      past.sort((a, b) => (st(b) === 'showed') - (st(a) === 'showed') || Date.parse(b.startTime) - Date.parse(a.startTime));
+      first = past[0] || null;
+      if (first) out.first_call = { at: first.startTime, status: st(first) || null };
+    } catch (e) {
+      out.notes.push(`GHL first-call lookup failed: ${e.message}`);
+    }
+  }
+
+  // An existing job: made after the first call, or recently when the call is unknown.
+  const live = jobs.filter(j => !['failed', 'cancelled'].includes(j.status));
+  const since = first ? Date.parse(first.startTime) - 60 * 60 * 1000 : Date.now() - JOB_REUSE_DAYS * 24 * 3600 * 1000;
+  const reuse = live.find(j => Date.parse(j.created_at) >= since) || null;
+  if (reuse) out.existing_job = { job_id: reuse.id, status: reuse.status, created_at: reuse.created_at, rep: reuse.rep_name || null,
+                                   why: first ? 'made after the first call' : `made in the last ${JOB_REUSE_DAYS} days` };
+  out.other_jobs = jobs.filter(j => !reuse || j.id !== reuse.id).map(j => ({ job_id: j.id, status: j.status, created_at: j.created_at }));
+
+  // The rep: the first call's assignee, else the Sales opportunity owner, else the contact owner.
+  let rep = first ? await getRepByGhlUserId(first.assignedUserId).catch(() => null) : null;
+  if (rep) out.rep_from = 'first_call';
+  if (!rep && contact && contact.id) {
+    const opp = await lookupGHLOpportunityOwner(contact.id).catch(() => null);
+    rep = opp ? await getRepByGhlUserId(opp.ghl_user_id).catch(() => null) : null;
+    if (rep) out.rep_from = 'opportunity_owner';
+  }
+  if (!rep && contact && contact.ghl_user_id) {
+    rep = await getRepByGhlUserId(contact.ghl_user_id).catch(() => null);
+    if (rep) out.rep_from = 'contact_owner';
+  }
+  out.rep_slug = rep ? rep.slug : null;
+
+  // Reusing a job needs no transcript search (the slowest part).
+  if (out.existing_job && !forceNew) return out;
+
+  if (transcriptId) {
+    out.transcript = { id: transcriptId, source: transcriptSource };
+    out.transcript_pick = 'given';
+    return out;
+  }
+  try {
+    const info = { name: contact && contact.name, company: contact && contact.company };
+    const [ff, zm] = await Promise.all([
+      findFirefliesTranscripts(email, info).catch(() => []),
+      findZoomRecordings(email, info).catch(() => [])
+    ]);
+    const ranked = rankCallCandidates(ff || [], zm || [], email);
+    let pick = first ? pickAutoJobTranscript(ranked, Date.parse(first.startTime), tz) : null;
+    out.transcript_pick = pick ? 'first_call_appointment' : null;
+    if (!pick) {
+      pick = ranked.find(c => c._source !== 'zoom' || (c._zoom && c._zoom.hasTranscript)) || null;
+      if (pick) out.transcript_pick = 'best_guess';
+    }
+    if (pick) out.transcript = { id: pick.id, source: pick._source || 'fireflies', title: pick.title || null,
+                                 date: pick.date || pick.dateString || null, minutes: pick.duration || null };
+    out.alternatives = ranked.filter(c => !pick || c.id !== pick.id).slice(0, 3).map(c => ({
+      id: c.id, source: c._source || 'fireflies', title: c.title || null, date: c.date || c.dateString || null, minutes: c.duration || null
+    }));
+  } catch (e) {
+    out.notes.push(`Transcript search failed: ${e.message}`);
+  }
+  if (!out.transcript) out.notes.push('No Call 1 transcript found; extract will search on its own and the brief may be thin.');
+  return out;
+}
+
+/**
+ * What a closer checks before sending the link, as data. `fix` = wrong or
+ * unfinished in front of the prospect; `look` = worth a glance (gaps the call
+ * never covered, weak numbers). Each item names the edit_fields path that fixes
+ * it where there is one. Pure apart from what it is given.
+ */
+function jobQaReport(job, tasks, progress) {
+  const ext = job.extracted_data || {};
+  const ov  = ext._overrides || {};
+  const gen = ext._generated || {};
+  const icp = ext.icp || {};
+  const byType = {};
+  (tasks || []).forEach(t => { byType[t.task_type] = t; });
+  const fix = [], look = [];
+  const add = (list, id, message, path) => list.push(path ? { id, message, path } : { id, message });
+
+  if (progress && progress.attention) progress.attention.forEach(a => add(look, 'pipeline', a));
+
+  const tr = ext._meta && ext._meta.transcript;
+  if (tr && tr.found === false) {
+    add(fix, 'no_transcript', 'No Call 1 transcript was used, so the brief is a guess. Rebuild it from the right call (Prospect Infos, change call).');
+  }
+
+  // Invite copy: titles over 60 characters, em dashes, unfinished placeholders.
+  const wt = (byType.webinar_titles && byType.webinar_titles.output_data) || gen.webinarTitles || null;
+  const variants = (wt && (wt.variants || wt.calendar_blockers || wt.titles)) || [];
+  [0, 1, 2].forEach(i => {
+    const v = variants[i];
+    if (!v && !ov[`webinar_title_${i}`]) return;
+    const L = 'ABC'[i], low = 'abc'[i];
+    const title = ov[`webinar_title_${i}`] || ov.webinar_title || (v && v.title) || '';
+    if (title.length > 60) add(fix, `invite_${low}_title_long`, `Invite ${L} title is ${title.length} characters (limit 60).`, `invite.${low}.title`);
+    if (QA_EM_DASH_RE.test(title)) add(fix, `invite_${low}_title_dash`, `Invite ${L} title has an em dash.`, `invite.${low}.title`);
+    if (UNFINISHED_COPY_RE.test(title)) add(fix, `invite_${low}_title_placeholder`, `Invite ${L} title has a placeholder.`, `invite.${low}.title`);
+    const desc = ov[`webinar_desc_${i}`] ||
+      (v ? Object.entries(v).filter(([k, x]) => !k.startsWith('_') && k !== 'title' && typeof x === 'string').map(([, x]) => x).join('\n') : '');
+    if (QA_EM_DASH_RE.test(desc)) add(fix, `invite_${low}_desc_dash`, `Invite ${L} description has an em dash.`, `invite.${low}.description`);
+    if (UNFINISHED_COPY_RE.test(desc)) add(fix, `invite_${low}_desc_placeholder`, `Invite ${L} description has a placeholder like [name] or TBD.`, `invite.${low}.description`);
+  });
+  if (!variants.length && byType.webinar_titles && byType.webinar_titles.status === 'completed') {
+    add(fix, 'invite_missing', 'The invite copy step finished but left no variants. Regenerate the invite copy.');
+  }
+
+  // Deck (v2): em dashes and placeholders in what the prospect reads.
+  if ((job.portal_version || 'v1') === 'v2') {
+    try {
+      for (const sl of composeWebinarSlides(job)) {
+        const text = [sl.headline, sl.sub].filter(Boolean).join(' ');
+        if (QA_EM_DASH_RE.test(text)) add(fix, `deck_${sl.n}_dash`, `Deck slide ${sl.n} (${sl.step}) has an em dash.`, `deck.${sl.n}.headline`);
+        if (UNFINISHED_COPY_RE.test(text)) add(fix, `deck_${sl.n}_placeholder`, `Deck slide ${sl.n} (${sl.step}) has a placeholder.`, `deck.${sl.n}.headline`);
+      }
+    } catch (e) { /* the deck is optional for QA */ }
+  }
+
+  // Leads and market size.
+  const leadOut = byType.lead_list && byType.lead_list.output_data;
+  const leads = Array.isArray(gen.leads) ? gen.leads.length : (leadOut && Array.isArray(leadOut.leads) ? leadOut.leads.length : 0);
+  if (byType.lead_list && byType.lead_list.status === 'completed' && leads < 10) {
+    add(look, 'few_leads', `Only ${leads} leads${gen.lead_warning ? ` (${String(gen.lead_warning).slice(0, 140)})` : ''}. Widen the ICP and rerun the lead search.`, 'icp.apollo_titles');
+  }
+  const tamTask = byType.tam_estimate && byType.tam_estimate.output_data;
+  const tam = ov.tam_total ?? (tamTask && tamTask.tam_total) ?? gen.tam_total ?? (leadOut && leadOut.total) ?? null;
+  if (tam == null || tam === '' || Number(tam) === 0) add(look, 'no_tam', 'No market size (TAM) yet.', 'override.tam_total');
+
+  // Locations Apollo can't search on.
+  const vague = (icp.apollo_geography || []).filter(g => /^(europe|global|worldwide|international|emea|apac|latam|asia|africa|middle east)$/i.test(String(g).trim()));
+  if (vague.length) add(look, 'vague_geography', `Location "${vague.join('", "')}" is a region, not a country Apollo can search. List the countries instead.`, 'icp.apollo_geography');
+
+  // ROI and gaps the call never covered.
+  const seed = resolveRoiSeed(job);
+  if (seed.ltv === '') add(look, 'no_ltv', 'Year 1 revenue per client is missing, so the ROI model is blank. Ask the closer.', 'override.roi_ltv');
+  const gaps = [['prospect', 'offer_description'], ['angle', 'pain'], ['angle', 'result'], ['icp', 'role']]
+    .filter(([sec, k]) => { const v = ext[sec] && ext[sec][k]; return v == null || v === '' || (Array.isArray(v) && !v.length); })
+    .map(([sec, k]) => `brief.${sec}.${k}`);
+  if (gaps.length) add(look, 'brief_gaps', `Not covered on the call: ${gaps.join(', ')}.`, gaps[0]);
+  if (!job.rep_name) add(look, 'no_rep', 'No rep is assigned.', 'job.rep');
+
+  const state = progress ? progress.state : (job.status === 'completed' ? 'done' : 'running');
+  return {
+    job_id: job.id,
+    state,
+    ready_to_send: state !== 'running' && !fix.length,
+    fix,
+    look,
+    summary: state === 'running'
+      ? 'Still building; check again when it is done.'
+      : fix.length
+        ? `${fix.length} thing${fix.length > 1 ? 's' : ''} to fix before sending${look.length ? `, ${look.length} to look at` : ''}.`
+        : look.length ? `Ready to send. ${look.length} thing${look.length > 1 ? 's' : ''} worth a look.` : 'Ready to send.'
+  };
+}
+
 // ── Library benchmarks — the numbers the webinar deck is allowed to claim ────
 //
 // The deck used to carry unlabelled schematic motifs precisely because nobody
@@ -1656,7 +1924,7 @@ function webinarFallback(key, ctx) {
     bold_claim: {
       headline: 'The bottleneck is not where most people look.',
       sub: 'It is upstream of the thing everyone tries to fix first.',
-      line: 'Ninety minutes on where the real constraint sits — and what moves once you find it.'
+      line: 'Ninety minutes on where the real constraint sits, and what moves once you find it.'
     },
     problem: {
       headline: 'The problem is not a lack of effort.',
@@ -1665,7 +1933,7 @@ function webinarFallback(key, ctx) {
     },
     cost_of_waiting: {
       headline: 'Another year of this costs more than fixing it.',
-      sub: 'Not in one big loss — in the small ones that never get counted.',
+      sub: 'Not in one big loss, but in the small ones that never get counted.',
       line: 'We will size it against your own numbers on the call rather than quote an average.'
     },
     good_looks_like: {
@@ -1716,7 +1984,7 @@ function composeWebinarSlides(job) {
   const wb    = ext.webinar || {};
   const ov    = ext._overrides || {};
   const titles = (icp.apollo_titles || []).slice(0, 3).join(', ');
-  const geo    = geoDisplayFromIcp(icp);
+  const geo    = geoShortLabel(icp);
   const ind    = icpIndustryLabel(icp);
   // offering is spliced into a sentence, so it has to be a SHORT noun phrase.
   // offer_description is a full paragraph — using it produced a run-on close
@@ -5523,6 +5791,14 @@ function geoDisplayFromIcp(icp) {
     ? icp.apollo_geography.map(v => String(v == null ? '' : v).trim()).filter(Boolean) : [];
   return g.join(', ');
 }
+// The same locations, short enough to sit in a slide line. Sixteen countries
+// spliced into "Who this is for" ran off the slide, and closers kept rewriting it.
+function geoShortLabel(icp) {
+  const g = Array.isArray(icp && icp.apollo_geography)
+    ? icp.apollo_geography.map(v => String(v == null ? '' : v).trim()).filter(Boolean) : [];
+  if (g.length <= 3) return g.join(', ');
+  return `${g.slice(0, 2).join(', ')} and ${g.length - 2} more locations`;
+}
 // Does this read as location tokens ("Europe, United States") rather than a
 // sentence ("Global, with near-term focus on civilian markets; US entry discussed")?
 function looksLikeGeoTokens(v) {
@@ -6198,6 +6474,9 @@ async function generateWebinarTitles(extracted, companyName, job = null, customI
     console.log(`[webinar_titles] _recommended_index missing/invalid (was ${JSON.stringify(parsed._recommended_index)}) — derived ${derived} from variant scores`);
     parsed._recommended_index = derived;
   }
+  // No em dashes in anything the prospect reads. The prompts are full of them,
+  // so the model copies them, and closers were fixing each one by hand.
+  parsed.variants = parsed.variants.map(v => withoutEmDashes(v));
   // Attach brain meta + generation timestamp + the new accuracy fields so the
   // portal can render "Brain · N principles · K examples · confidence X/10"
   // and a risk-flag warning row in edit mode. _analysis is also preserved at
@@ -6221,6 +6500,32 @@ async function generateWebinarTitles(extracted, companyName, job = null, customI
     risk_flags: Array.isArray(analysis.risk_flags) ? analysis.risk_flags : [],
   };
   return parsed;
+}
+
+/**
+ * Replaces em dashes in prospect-facing copy: a dash between words becomes a
+ * comma, one at the start or end of a line goes. Walks strings in arrays and
+ * objects; keys starting with "_" (scores, analysis) are left alone.
+ */
+function withoutEmDashes(value) {
+  if (typeof value === 'string') {
+    if (!value.includes('\u2014')) return value;
+    return value
+      .split('\n')
+      .map(line => line
+        .replace(/^\s*\u2014\s*/, '')
+        .replace(/\s*\u2014\s*$/, '')
+        .replace(/(\S)\s*\u2014\s*(?=\S)/g, '$1, ')
+        .replace(/,\s*([,.;:!?])/g, '$1'))
+      .join('\n');
+  }
+  if (Array.isArray(value)) return value.map(withoutEmDashes);
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) out[k] = k.startsWith('_') ? v : withoutEmDashes(v);
+    return out;
+  }
+  return value;
 }
 
 // ── ROI model math ────────────────────────────────────────────────────────────
@@ -9288,7 +9593,8 @@ const server = http.createServer(async (req, res) => {
           ? mcp.TOOLS.map(t => ({
               name: t.name,
               title: t.title,
-              gated: (t.inputSchema && t.inputSchema.required || []).includes('confirm')
+              gated: (t.inputSchema && t.inputSchema.required || []).includes('confirm'),
+              lean:  !!t.lean
             }))
           : []
       }));
@@ -9384,6 +9690,14 @@ const server = http.createServer(async (req, res) => {
       const patch = { updated_at: new Date().toISOString() };
       if (typeof body.enabled      === 'boolean') patch.enabled      = body.enabled;
       if (typeof body.allow_delete === 'boolean') patch.allow_delete = body.allow_delete;
+      if (body.tool_profile !== undefined) {
+        if (body.tool_profile !== 'full' && body.tool_profile !== 'lean') {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'tool_profile must be "full" or "lean".' }));
+          return;
+        }
+        patch.tool_profile = body.tool_profile;
+      }
       if (typeof body.name === 'string') {
         const name = body.name.trim().slice(0, 60);
         if (!name) {
@@ -9395,11 +9709,17 @@ const server = http.createServer(async (req, res) => {
       }
       if (Object.keys(patch).length === 1) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Nothing to update. Send name, enabled or allow_delete.' }));
+        res.end(JSON.stringify({ error: 'Nothing to update. Send name, enabled, allow_delete or tool_profile.' }));
         return;
       }
       const r = await supabaseRequest('PATCH', `/rest/v1/mcp_connectors?id=eq.${encodeURIComponent(id)}`,
         patch, { 'Prefer': 'return=representation' });
+      if (r.status >= 400 && patch.tool_profile) {
+        // PGRST204: the column isn't there yet (migration 20261210_mcp_usage.sql).
+        res.writeHead(409, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Tool profiles need a database update first (migration 20261210_mcp_usage.sql).' }));
+        return;
+      }
       const row = Array.isArray(r.body) ? r.body[0] : r.body;
       if (!row) {
         res.writeHead(404, { 'Content-Type': 'application/json' });
@@ -9431,6 +9751,38 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify({ deleted: true }));
     } catch (e) {
       console.error('[DELETE /api/admin/mcp-connectors/:id]', e.message);
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: e.message }));
+    }
+    return;
+  }
+
+  // ── GET /api/admin/mcp-usage?days=7 — what the bots spend on Deal Forge ────
+  // Summarises sales_assets.mcp_calls: calls and bytes returned per tool, per
+  // connector, and calls per job (the "how many steps does one job take" number).
+  // Bytes returned are what lands in the bot's context. No argument values are
+  // stored, so nothing here is prospect PII beyond job ids.
+  if (req.method === 'GET' && urlPath === '/api/admin/mcp-usage') {
+    setCors(res);
+    try {
+      const q = new URL(req.url, 'http://x').searchParams;
+      const days = Math.min(Math.max(parseInt(q.get('days'), 10) || 7, 1), 90);
+      const since = new Date(Date.now() - days * 24 * 3600 * 1000).toISOString();
+      const r = await supabaseRequest('GET',
+        `/rest/v1/mcp_calls?created_at=gte.${encodeURIComponent(since)}` +
+        '&select=connector_name,method,tool,job_id,ok,result_bytes,args_bytes,duration_ms,tool_profile,created_at' +
+        '&order=created_at.desc&limit=20000');
+      if (r.status >= 400) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ available: false, days,
+          note: 'The call log needs a database update first (migration 20261210_mcp_usage.sql).' }));
+        return;
+      }
+      const rows = Array.isArray(r.body) ? r.body : [];
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ available: true, days, ...summariseMcpCalls(rows) }));
+    } catch (e) {
+      console.error('[GET /api/admin/mcp-usage]', e.message);
       res.writeHead(500, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: e.message }));
     }
@@ -10791,6 +11143,34 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  // ── POST /api/jobs/resolve-call — existing job, or the Call 1 to build from ─
+  // Body: { email, transcript_id?, transcript_source?, force_new? }. See
+  // resolveJobCall. Read-only: it never creates anything.
+  if (req.method === 'POST' && urlPath === '/api/jobs/resolve-call') {
+    setCors(res);
+    try {
+      const body = await parseBody(req);
+      const email = String(body.email || '').trim().toLowerCase();
+      if (!email.includes('@')) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Valid email required' }));
+        return;
+      }
+      const out = await resolveJobCall(email, {
+        transcriptId: String(body.transcript_id || '').trim() || null,
+        transcriptSource: body.transcript_source === 'zoom' ? 'zoom' : 'fireflies',
+        forceNew: body.force_new === true
+      });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(out));
+    } catch (e) {
+      console.error('[POST /api/jobs/resolve-call]', e.message);
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: e.message }));
+    }
+    return;
+  }
+
   // ── POST /api/jobs — create job with confirmed brief, spawn full pipeline ──
   if (req.method === 'POST' && urlPath === '/api/jobs') {
     setCors(res);
@@ -10864,8 +11244,31 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'GET' && urlPath === '/api/jobs') {
     setCors(res);
     try {
-      const r = await supabaseRequest('GET', '/rest/v1/jobs?order=created_at.desc&limit=100');
-      console.log(`[GET /api/jobs] Supabase status=${r.status} rows=${Array.isArray(r.body) ? r.body.length : 'non-array'} USE_SUPABASE=${USE_SUPABASE}`);
+      // Optional filters, applied in the database (Grokbot's list_jobs used to
+      // fetch the 100 newest whole jobs and filter them itself):
+      //   q      — part of the prospect's email, company or name
+      //   email  — exact prospect email
+      //   status — one job status;  rep — assigned rep slug;  limit — 1-100
+      // Only the columns the list shows are read: extracted_data is the heavy one,
+      // and the list needs just its _auto flag.
+      const q = new URL(req.url, 'http://x').searchParams;
+      const filters = [];
+      const term = String(q.get('q') || '').replace(/[,()*\\"'%]/g, ' ').trim().slice(0, 80);
+      if (term) {
+        const like = encodeURIComponent(`*${term}*`);
+        filters.push(`or=(prospect_email.ilike.${like},prospect_company.ilike.${like},prospect_name.ilike.${like})`);
+      }
+      const email = String(q.get('email') || '').trim().toLowerCase();
+      if (email) filters.push(`prospect_email=eq.${encodeURIComponent(email)}`);
+      const status = String(q.get('status') || '').trim();
+      if (/^[a-z_]+$/.test(status)) filters.push(`status=eq.${status}`);
+      const rep = String(q.get('rep') || '').trim().toLowerCase();
+      if (/^[a-z0-9_-]+$/.test(rep)) filters.push(`rep_name=eq.${rep}`);
+      const limit = Math.min(Math.max(parseInt(q.get('limit'), 10) || 100, 1), 100);
+      const select = 'id,status,prospect_email,prospect_company,prospect_name,rep_name,portal_version,created_at,updated_at,auto:extracted_data->_auto';
+      const r = await supabaseRequest('GET',
+        `/rest/v1/jobs?select=${select}&order=created_at.desc&limit=${limit}${filters.length ? '&' + filters.join('&') : ''}`);
+      console.log(`[GET /api/jobs] Supabase status=${r.status} rows=${Array.isArray(r.body) ? r.body.length : 'non-array'}${filters.length ? ' filtered' : ''}`);
       if (r.status >= 400) console.error('[GET /api/jobs] Supabase error body:', JSON.stringify(r.body));
       const jobs = (r.status === 200 && Array.isArray(r.body)) ? r.body : [];
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -10877,7 +11280,7 @@ const server = http.createServer(async (req, res) => {
         prospect_name:   j.prospect_name,
         assigned_rep:    j.rep_name || null,
         portal_version:  j.portal_version || 'v1',
-        auto:            !!(j.extracted_data && j.extracted_data._auto),   // made by the daily auto-jobs run
+        auto:            !!(j.auto || (j.extracted_data && j.extracted_data._auto)),   // made by the daily auto-jobs run
         portal_url:      `/${j.id}/how-it-works`,
         created_at:      j.created_at,
         updated_at:      j.updated_at
@@ -10921,6 +11324,7 @@ const server = http.createServer(async (req, res) => {
         prospect_name:         job.prospect_name,
         prospect_website:      job.prospect_website,
         prospect_linkedin_url: job.prospect_linkedin_url,
+        assigned_rep:          job.rep_name || null,
         extracted_data:        job.extracted_data,
         brand_data:            job.brand_data,
         research_data:         job.research_data,
@@ -11460,6 +11864,27 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify(await jobProgress(job, tasks)));
     } catch (e) {
       console.error('[GET /api/jobs/:id/progress]', e.message);
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: e.message }));
+    }
+    return;
+  }
+
+  // ── GET /api/jobs/:id/qa — what to fix or look at before sending the link ─
+  if (req.method === 'GET' && /^\/api\/jobs\/[^/]+\/qa$/.test(urlPath)) {
+    setCors(res);
+    const jobId = urlPath.split('/')[3];
+    try {
+      const job = await getJob(jobId);
+      if (!job) { res.writeHead(404, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: 'Job not found' })); return; }
+      const tasks = await getTasksByJobId(jobId);
+      const settled = await settleStaleJobStatus(job, tasks).catch(() => null);
+      if (settled) job.status = settled;
+      const progress = await jobProgress(job, tasks);
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ ...jobQaReport(job, tasks, progress), message_for_rep: progress.message_for_rep }));
+    } catch (e) {
+      console.error('[GET /api/jobs/:id/qa]', e.message);
       res.writeHead(500, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: e.message }));
     }

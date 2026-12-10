@@ -28,15 +28,28 @@ For Lloyd and Gary. What makes Grokbot slow and expensive when it works on a Dea
 - **Measured on 80 recent jobs:** a typical new job drops from about 2.6 minutes to about 1.9. The slow cases, which were mostly jobs stuck behind another job started at the same moment, drop from 6.4 minutes to about 2.4 (the 90th percentile).
 - **The floor that remains:** reading the transcript (~56 s), then writing the invite copy (~47 s), then the calendar page (~9 s). Each of these needs the one before it.
 
+## December 2026: Deal Forge does the loop
+
+Grokbot's own audit showed most of its usage came from steps, not from any one big call: looking up the call, creating the job, polling, re-reading the job, opening the page in a browser to check it, then fixing. Each step re-sent the whole conversation and the full tool list. Deal Forge now does those loops on the server:
+
+- **`build_job`** finds or builds the job in one call (existing job, first-call appointment in GoHighLevel, recording, rep).
+- **`wait_for_job`** waits on the server and returns the links plus a QA list of what to fix, each with its `edit_fields` path. No polling, no re-reading, no browser check.
+- **`regenerate`** is one tool for every rerun.
+- **Lean tool list** per connector (Settings → Integrations → Tools: Lean): 8 tools, about 2K tokens per step instead of about 9K.
+- **Compact answers**: no pretty-printing, about 25% smaller. `list_jobs` and `get_job` return less.
+- **Call log** with a 7-day summary in Settings, so the effect can be measured.
+
+A normal job goes from 15 to 40 Grokbot steps to 3 to 5. The Grokbot prompt and handoff text that go with this are in `docs/grokbot-handoff-skill.md`.
+
 ## Cutting Grokbot's tokens (Grokbot-side changes)
 
 Every step Grokbot takes re-sends its system prompt, the tool list and the conversation so far, so the levers are:
 
 1. **Keep the start of every request identical** so prompt caching applies. xAI bills a repeated prompt prefix as cached input, at a lower rate; check their current pricing page for the size of the discount. Put the system prompt and tool list first, and anything that changes per request (dates, the prospect's name) after them.
-2. **Only load the tools Grokbot uses.** The Deal Forge tool list is about 8k tokens per request. `allowed_tools` in the connector config can drop the ones `edit_fields` replaces (`set_overrides`, `update_brief`, `update_icp`, `assign_rep`) and the admin ones (`worker_status`, `delete_job`). That saves roughly 3–4k tokens on every step.
+2. **Only load the tools Grokbot uses.** Set the connector to **Tools: Lean** in Deal Forge (since Dec 2026). That cuts the tool list from about 9K tokens to about 2K on every step.
 3. **Read narrowly.** Use `get_editable_fields` with `sections`, not `get_job` with `include: ["leads", "brief"]`. One big read stays in the conversation and is paid for again on every later step.
 4. **Compaction rules.** Once a tool result has been used, keep only what matters: the job id, what changed, and the link. Start a fresh conversation per prospect rather than one running thread.
-5. **Check progress at the pace Deal Forge sets.** `get_progress` returns `next_check_in_seconds` (20–60 s). A regenerate takes a minute or two however often you ask, and every check is a paid step.
+5. **Let Deal Forge wait.** `wait_for_job` waits on the server and answers when the job is done. Don't poll `get_progress` or re-read the job; every check is a paid step.
 6. **Batch edits.** Several changes go in one `edit_fields` call, not one call per field.
 
 Items 1–6 are configuration and prompt changes in Grokbot. Nothing in Deal Forge needs to change for them.

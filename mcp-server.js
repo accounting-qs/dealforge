@@ -97,10 +97,12 @@ if (ENV_TOKEN_OK) {
 
 let _loadConfig    = null;   // async () => row | null
 let _touchLastUsed = null;   // async () => void
+let _logCall       = null;   // (row) => void — one row per call into sales_assets.mcp_calls
 
 function configure(opts) {
   if (opts && typeof opts.loadConfig === 'function')    _loadConfig    = opts.loadConfig;
   if (opts && typeof opts.touchLastUsed === 'function') _touchLastUsed = opts.touchLastUsed;
+  if (opts && typeof opts.logCall === 'function')       _logCall       = opts.logCall;
 }
 
 const CONFIG_TTL_MS = 30 * 1000;
@@ -127,7 +129,7 @@ async function resolveConnectors() {
   if (ENV_TOKEN_OK) {
     list.push({
       id: null, name: 'DEALFORGE_MCP_TOKEN (env)', tokenHash: sha256(ENV_TOKEN),
-      enabled: true, allowDelete: ENV_ALLOW_DELETE, source: 'env'
+      enabled: true, allowDelete: ENV_ALLOW_DELETE, source: 'env', toolProfile: 'full'
     });
   }
 
@@ -144,6 +146,8 @@ async function resolveConnectors() {
           tokenHash: buf,
           enabled: !!row.enabled,
           allowDelete: !!row.allow_delete,
+          // 'lean' = the short tool list in LEAN_TOOLS, with short descriptions.
+          toolProfile: row.tool_profile === 'lean' ? 'lean' : 'full',
           source: 'settings'
         });
       }
@@ -398,11 +402,13 @@ async function callApi(method, apiPath, body, { timeoutMs = 30000 } = {}) {
  * it recover.
  */
 function okResult(data) {
-  return { content: [{ type: 'text', text: cap(JSON.stringify({ ok: true, data }, null, 2)) }] };
+  // Compact, not pretty-printed: indentation was ~25% of every answer, and every
+  // answer is re-sent to the model on each later step of the conversation.
+  return { content: [{ type: 'text', text: cap(JSON.stringify({ ok: true, data })) }] };
 }
 function failResult(code, message, extra) {
   const payload = { ok: false, error: { code, message, ...(extra || {}) } };
-  return { content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }], isError: true };
+  return { content: [{ type: 'text', text: JSON.stringify(payload) }], isError: true };
 }
 function fromApi(r) {
   return r.ok ? okResult(r.data) : failResult(String(r.kind || 'error').toUpperCase(), r.error, { http_status: r.status });
@@ -592,13 +598,198 @@ const BRIEF_SECTIONS = {
 };
 
 const TOOLS = [
+  // ── The lean path: build, wait, fix ────────────────────────────────────────
+  // Three calls cover a normal job: build_job → wait_for_job → edit_fields (only
+  // if the QA says so). Everything else is optional. Each Grokbot step re-sends
+  // the whole conversation, so fewer, smaller calls is the whole point.
+  {
+    name: 'build_job',
+    title: 'Get or build the job for a prospect',
+    description:
+      'The one call to get a Deal Forge job for a prospect. Deal Forge first looks for a job already made for ' +
+      'them (the nightly run builds most jobs from the first call). If there is none, it finds their first call ' +
+      'in GoHighLevel and the recording of that meeting, works out the rep, and starts the build. Answers at once ' +
+      'with the job id and links; then call wait_for_job. Pass transcript_id only if the closer named a specific ' +
+      'recording, and force_new:true only to build a new job when one already exists. Building spends Claude ' +
+      'tokens and Apollo searches; reusing spends nothing.',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+    inputSchema: {
+      type: 'object', required: ['email'],
+      properties: {
+        email:             { type: 'string', description: 'Prospect email.' },
+        rep:               { type: 'string', description: 'Rep slug, only if the closer said who. Otherwise Deal Forge works it out from GoHighLevel.' },
+        transcript_id:     { type: 'string', description: 'A specific recording to build from.' },
+        transcript_source: { type: 'string', enum: ['fireflies', 'zoom'], default: 'fireflies' },
+        website:           { type: 'string' },
+        linkedin_url:      { type: 'string' },
+        brief:             { type: 'object', additionalProperties: true,
+                             description: 'Facts the closer confirmed, by brief section, e.g. {"metrics":{"ltv":"$48,000"}}. They win over the transcript.' },
+        force_new:         { type: 'boolean', default: false }
+      }
+    },
+    async run(args) {
+      const email = String(args.email || '').trim().toLowerCase();
+      if (!email.includes('@')) throw new ToolError('INVALID_ARGUMENT', `email must be a valid address, got: ${email || '(empty)'}`);
+      const rr = await callApi('POST', '/api/jobs/resolve-call', {
+        email, transcript_id: args.transcript_id, transcript_source: args.transcript_source, force_new: args.force_new === true
+      }, { timeoutMs: 90000 });
+      if (!rr.ok) return fromApi(rr);
+      const found = rr.data || {};
+      const shortLinks = id => ({ prospect_url: `${PUBLIC_BASE_URL}/${id}/how-it-works`, editor_url: `${PUBLIC_BASE_URL}/${id}/how-it-works?edit=true` });
+
+      if (found.existing_job && args.force_new !== true) {
+        const j = found.existing_job;
+        return okResult({
+          job_id: j.job_id, reused: true, status: j.status, rep: j.rep, why: j.why, created_at: j.created_at,
+          ...shortLinks(j.job_id),
+          next: j.status === 'completed' || j.status === 'partial' ? 'Call wait_for_job for the QA check.' : 'Call wait_for_job.'
+        });
+      }
+
+      const rep = String(args.rep || '').trim().toLowerCase() || found.rep_slug || null;
+      const t = found.transcript;
+      const r = await callApi('POST', '/api/jobs', {
+        email,
+        websiteUrl: args.website || (found.contact && found.contact.website) || undefined,
+        linkedin_url: args.linkedin_url,
+        repName: rep,
+        tam_method: 'research',
+        transcript_id: t ? t.id : undefined,
+        transcript_source: t ? t.source : 'fireflies',
+        // Shown in Prospect Infos as "picked by …".
+        transcript_picked_by: t ? (found.transcript_pick === 'given' ? 'rep'
+          : found.transcript_pick === 'first_call_appointment' ? 'first-call match' : 'best-guess match') : undefined,
+        portal_version: 'v2',
+        brief: args.brief || {}
+      });
+      if (!r.ok) return fromApi(r);
+      const id = r.data && r.data.job_id;
+      const out = {
+        job_id: id, reused: false, rep, rep_from: args.rep ? 'given' : found.rep_from,
+        call: t ? { title: t.title || null, date: t.date || null, minutes: t.minutes || null, picked: found.transcript_pick } : null,
+        ...(id ? shortLinks(id) : {}),
+        next: 'Call wait_for_job.'
+      };
+      if (found.transcript_pick === 'best_guess' && found.alternatives && found.alternatives.length) {
+        out.call_check = 'No first-call appointment matched, so this is the best-looking recording. If the closer says it is the wrong call, rebuild with build_job force_new:true and one of these transcript_ids.';
+        out.other_calls = found.alternatives;
+      }
+      if (found.notes && found.notes.length) out.notes = found.notes;
+      return okResult(out);
+    }
+  },
+  {
+    name: 'wait_for_job',
+    title: 'Wait for a job, then check it',
+    description:
+      'Waits on the server while a job builds or something regenerates, and answers as soon as it is done, with ' +
+      'the links and a QA check: "fix" is what is wrong in front of the prospect, "look" is worth a glance; each ' +
+      'item has the edit_fields path that fixes it. If the wait ends first, it returns message_for_rep (send it to ' +
+      'the closer) and the time left; call it again. Use it instead of polling or re-reading the job, and instead ' +
+      'of checking the live page in a browser.',
+    annotations: { readOnlyHint: true, openWorldHint: false },
+    inputSchema: {
+      type: 'object', required: ['job_id'],
+      properties: {
+        job_id: S.jobId,
+        max_wait_seconds: { type: 'integer', minimum: 0, maximum: 110, default: 45, description: 'How long to wait before answering anyway. 0 = check once.' }
+      }
+    },
+    async run(args) {
+      const id = jobId(args);
+      const wait = Number.isInteger(args.max_wait_seconds) ? Math.min(Math.max(args.max_wait_seconds, 0), 110) : 45;
+      const deadline = Date.now() + wait * 1000;
+      for (;;) {
+        const p = await callApi('GET', `/api/jobs/${id}/progress`);
+        if (!p.ok) return fromApi(p);
+        const prog = p.data || {};
+        if (prog.state !== 'running') {
+          const q = await callApi('GET', `/api/jobs/${id}/qa`);
+          if (!q.ok) return fromApi(q);
+          const qa = q.data || {};
+          return okResult({
+            job_id: id, state: prog.state, ready_to_send: qa.ready_to_send, summary: qa.summary,
+            fix: qa.fix, look: qa.look, message_for_rep: prog.message_for_rep,
+            prospect_url: `${PUBLIC_BASE_URL}/${id}/how-it-works`,
+            editor_url: `${PUBLIC_BASE_URL}/${id}/how-it-works?edit=true`,
+            pipeline_seconds: prog.pipeline_seconds || undefined
+          });
+        }
+        const left = deadline - Date.now();
+        if (left < 4000) {
+          return okResult({
+            job_id: id, state: 'running', percent: prog.percent, eta_text: prog.eta_text, eta_seconds: prog.eta_seconds,
+            message_for_rep: prog.message_for_rep,
+            attention: prog.attention && prog.attention.length ? prog.attention : undefined,
+            next: 'Call wait_for_job again.'
+          });
+        }
+        await new Promise(rs => setTimeout(rs, Math.min(WAIT_POLL_MS, left - 3000)));
+      }
+    }
+  },
+  {
+    name: 'regenerate',
+    title: 'Regenerate part of a job',
+    description:
+      'Rebuilds one part of a job, then call wait_for_job. what: "invite_copy" rewrites the three invite variants ' +
+      '(prompt steers it; manual invite edits are cleared) · "leads" re-runs the Apollo lead search with the current ' +
+      'ICP · "tam" re-sizes the market (tam_method, default research, 1-3 min) · "brand" re-scrapes the logo and ' +
+      'colours (website corrects the URL) · "everything" rebuilds brand, host research, invite copy and the ' +
+      'calendar page. It spends credits and replaces the old output, so confirm must be true.',
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+    inputSchema: {
+      type: 'object', required: ['job_id', 'what', 'confirm'],
+      properties: {
+        job_id: S.jobId,
+        what: { type: 'string', enum: ['invite_copy', 'leads', 'tam', 'brand', 'everything'] },
+        prompt: { type: 'string', description: 'invite_copy only: what to change, up to 800 characters.' },
+        tam_method: { type: 'string', enum: ['research', 'apollo', 'llm', 'llm_pure'], default: 'research', description: 'tam only.' },
+        website: { type: 'string', description: 'brand only: the corrected website.' },
+        confirm: S.confirm
+      }
+    },
+    async run(args) {
+      const id = jobId(args);
+      needConfirm(args, 'This spends credits and replaces the existing output.');
+      let r;
+      switch (args.what) {
+        case 'invite_copy': r = await callApi('POST', `/api/jobs/${id}/regenerate/webinar-titles`, { prompt: args.prompt || '' }); break;
+        case 'leads':       r = await callApi('POST', `/api/jobs/${id}/rerun-apollo`, {}); break;
+        case 'tam':         r = await callApi('POST', `/api/jobs/${id}/rerun-tam`, { tam_method: args.tam_method || 'research' }, { timeoutMs: 60000 }); break;
+        case 'brand':       r = await callApi('POST', `/api/jobs/${id}/rescan-brand-colors`, args.website ? { website: args.website } : {}, { timeoutMs: 90000 }); break;
+        case 'everything':  r = await callApi('POST', `/api/jobs/${id}/regenerate`, {}); break;
+        default: throw new ToolError('INVALID_ARGUMENT', 'what must be invite_copy, leads, tam, brand or everything.');
+      }
+      if (!r.ok) return fromApi(r);
+      const d = r.data || {};
+      // The invite-copy and lead-search reruns answer before they mark themselves
+      // running, so a wait_for_job sent straight away would see the old, finished
+      // job and return its QA. Hold until the rerun shows (a few seconds at most).
+      if (args.what === 'invite_copy' || args.what === 'leads') {
+        const kind = args.what === 'invite_copy' ? 'invite_copy' : 'lead_search';
+        for (let i = 0; i < 8; i++) {
+          await new Promise(rs => setTimeout(rs, REGEN_SETTLE_MS));
+          const p = await callApi('GET', `/api/jobs/${id}/progress`);
+          if (!p.ok || (p.data && (p.data.background || []).some(b => b.kind === kind))) break;
+        }
+      }
+      return okResult({
+        job_id: id, started: args.what,
+        cleared_overrides: d.cleared_overrides || undefined,
+        tam_total: d.output && d.output.tam_total != null ? d.output.tam_total : undefined,
+        next: args.what === 'brand' ? 'Done. Brand colours are updated.' : 'Call wait_for_job.'
+      });
+    }
+  },
+
   // ── Read ───────────────────────────────────────────────────────────────────
   {
     name: 'list_jobs',
     title: 'List jobs',
     description:
-      'List recent Deal Forge jobs, newest first. Returns identity, status and the prospect portal link for each. ' +
-      'The underlying endpoint returns the 100 most recent; filters below are applied to that window.',
+      'List Deal Forge jobs, newest first, with identity, status and the prospect portal link for each. ' +
+      'Filters run in the database across every job, not just the newest 100.',
     annotations: { readOnlyHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -611,24 +802,20 @@ const TOOLS = [
       }
     },
     async run(args) {
-      const r = await callApi('GET', '/api/jobs');
+      const qs = new URLSearchParams();
+      if (args.status) qs.set('status', args.status);
+      if (args.rep)    qs.set('rep', String(args.rep));
+      if (args.query)  qs.set('q', String(args.query));
+      qs.set('limit', String(args.limit || 25));
+      const r = await callApi('GET', `/api/jobs?${qs.toString()}`);
       if (!r.ok) return fromApi(r);
-      let rows = Array.isArray(r.data) ? r.data : [];
-      if (args.status) rows = rows.filter(j => j.status === args.status);
-      if (args.rep)    rows = rows.filter(j => (j.assigned_rep || '') === args.rep);
-      if (args.query) {
-        const q = String(args.query).toLowerCase();
-        rows = rows.filter(j =>
-          [j.prospect_email, j.prospect_company, j.prospect_name]
-            .some(v => String(v || '').toLowerCase().includes(q)));
-      }
-      const total = rows.length;
-      rows = rows.slice(0, args.limit || 25).map(j => ({
-        ...j,
-        prospect_url: `${PUBLIC_BASE_URL}/${j.job_id}/how-it-works`,
-        editor_url:   `${PUBLIC_BASE_URL}/${j.job_id}/how-it-works?edit=true`
+      const rows = (Array.isArray(r.data) ? r.data : []).map(j => ({
+        job_id: j.job_id, status: j.status, company: j.prospect_company, name: j.prospect_name,
+        email: j.prospect_email, rep: j.assigned_rep, version: j.portal_version, auto: j.auto || undefined,
+        created_at: j.created_at,
+        prospect_url: `${PUBLIC_BASE_URL}/${j.job_id}/how-it-works`
       }));
-      return okResult({ count: rows.length, matched: total, jobs: rows });
+      return okResult({ count: rows.length, jobs: rows });
     }
   },
   {
@@ -650,16 +837,9 @@ const TOOLS = [
     },
     async run(args) {
       const id = jobId(args);
-      // GET /api/jobs/:id does not return the assigned rep — only the list
-      // endpoint does. Fetch both so the agent can see who owns the job.
-      const [r, listR] = await Promise.all([
-        callApi('GET', `/api/jobs/${id}`),
-        callApi('GET', '/api/jobs')
-      ]);
+      const r = await callApi('GET', `/api/jobs/${id}`);
       if (!r.ok) return fromApi(r);
-      const row = listR.ok && Array.isArray(listR.data)
-        ? listR.data.find(j => j.job_id === id) : null;
-      return okResult(summariseJob({ ...r.data, assigned_rep: row ? row.assigned_rep : null }, args.include));
+      return okResult(summariseJob(r.data, args.include));
     }
   },
   {
@@ -826,7 +1006,8 @@ const TOOLS = [
     name: 'create_job',
     title: 'Create job',
     description:
-      'Create a job and start the pipeline. FOR PRODUCTION CREATES, call prefetch_prospect first and pass the ' +
+      'Create a job and start the pipeline. PREFER build_job: it does the lookup below on the server in one call ' +
+      'and reuses a job that already exists. FOR PRODUCTION CREATES with this tool, call prefetch_prospect first and pass the ' +
       'transcript_id you picked plus the rep_name it resolved from GoHighLevel — auto-matching by email alone picks ' +
       'the wrong call often enough to matter (a later meeting instead of the Business Evaluation / Call 1). ' +
       'Creating with a bare email is the quick path for testing, not the recommended one: extract will search ' +
@@ -1224,8 +1405,8 @@ const TOOLS = [
       'Recompute total addressable market with a chosen method and clear any manual TAM overrides. ' +
       'research = Market Research (default): web-researched, industry by industry, breaking umbrella industries ' +
       'into sub-industries and adding adjacent ones; reads job.tam_notes (set with edit_fields) for the rep\'s own ' +
-      'figures. It is queued and takes 1-3 minutes: the call returns queued:true, then poll get_job until ' +
-      'tasks.tam_estimate is completed and read include:["tam_breakdown"]. The lead list search adds the research\'s ' +
+      'figures. It is queued and takes 1-3 minutes: the call returns queued:true, then call wait_for_job (or ' +
+      'get_progress) until it is done, and read get_job include:["tam_breakdown"]. The lead list search adds the research\'s ' +
       'ready-now keywords (job.use_research_filters, on by default), but a TAM rerun does not refresh the lead list: ' +
       'call rerun_apollo afterwards to use the new keywords (spends Apollo credits). ' +
       'apollo = exact Apollo count (no AI, no token spend). llm = AI planner grounded in real Apollo probes. ' +
@@ -1416,6 +1597,62 @@ const TOOLS = [
   }
 ];
 
+// ── Lean profile ─────────────────────────────────────────────────────────────
+// A connector set to "lean" in Settings → Integrations sees only these tools,
+// with these short descriptions. The full list is ~31 KB of JSON (~8K tokens)
+// and an agent re-sends it on every step; this is about a fifth of that. The
+// other tools still answer if called by name.
+const LEAN = {
+  build_job: {},
+  wait_for_job: {},
+  regenerate: {},
+  edit_fields: {
+    leanDescription:
+      'Change any number of fields in one call: changes = {path: value}. Paths come from a wait_for_job "fix" or ' +
+      '"look" item or from get_editable_fields, e.g. {"invite.a.title": "...", "deck.3.headline": "...", ' +
+      '"override.roi_ltv": 48000, "brief.angle.pain": "...", "icp.apollo_titles": ["CFO"], "job.rep": "ryan"}. ' +
+      'Instant, spends nothing. "rejected" says why a path failed; "next" says if a regenerate is needed.'
+  },
+  get_editable_fields: {
+    leanDescription:
+      'Every rep-editable field with its value and the path that edits it. Pass sections to read only what you ' +
+      'need: ["invite"] is about 2 KB, everything about 11 KB.'
+  },
+  get_job: {
+    leanDescription:
+      'Compact view of one job: prospect, rep, each step\'s status, TAM and lead numbers, links. include adds ' +
+      'heavy sections; ask only for the one you need.',
+    leanInputSchema: {
+      type: 'object', required: ['job_id'],
+      properties: {
+        job_id: { type: 'string' },
+        include: { type: 'array', items: { type: 'string', enum: ['brief', 'icp', 'overrides', 'leads', 'webinar', 'deck', 'roi', 'brand', 'research', 'tam_breakdown', 'apollo_diagnostics'] } }
+      }
+    }
+  },
+  list_jobs: {
+    leanDescription: 'Find jobs, newest first. query matches email, company or name.'
+  },
+  list_case_studies: {
+    leanDescription:
+      'Quantum Scaling\'s own case-study clients (never the prospect\'s). tab = only those cleared for that tab; ' +
+      'job_id = the two picked automatically for a job. Put the ids in edit_fields case_studies.<surface>.'
+  }
+};
+for (const t of TOOLS) if (LEAN[t.name]) Object.assign(t, { lean: true }, LEAN[t.name]);
+
+const LEAN_INSTRUCTIONS =
+  'Deal Forge builds a prospect\'s sales assets after their first call. For a prospect: build_job with their ' +
+  'email (it reuses the job the nightly run made, or builds one), then wait_for_job, which waits on the server ' +
+  'and returns the links and a QA list. If "fix" has items, correct them with ONE edit_fields call. Send the ' +
+  'closer prospect_url (safe for the prospect) or editor_url (rep only). Don\'t poll, re-read the job or open ' +
+  'the page in a browser: wait_for_job already checked it. After a tool answer, keep only the job id, what ' +
+  'changed and the links. Tools that spend credits need confirm:true.';
+
+// Poll interval inside wait_for_job: loopback calls, so cheap; no model step.
+const WAIT_POLL_MS = 5000;
+const REGEN_SETTLE_MS = 750;
+
 const TOOLS_BY_NAME = new Map(TOOLS.map(t => [t.name, t]));
 
 // ── Minimal argument validation ──────────────────────────────────────────────
@@ -1455,6 +1692,9 @@ function validateArgs(tool, args) {
 const rpcOk    = (id, result) => ({ jsonrpc: '2.0', id, result });
 const rpcError = (id, code, message) => ({ jsonrpc: '2.0', id, error: { code, message } });
 
+// Every tool stays callable on every profile — the lean profile only shortens
+// what tools/list advertises, it is not a permission. An agent that remembers an
+// old tool name keeps working.
 async function callTool(name, rawArgs, cfg) {
   const tool = TOOLS_BY_NAME.get(name);
   if (!tool) {
@@ -1462,17 +1702,58 @@ async function callTool(name, rawArgs, cfg) {
   }
   const args = rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? rawArgs : {};
   const started = Date.now();
+  let result, outcome;
   try {
     validateArgs(tool, args);
-    const result = await tool.run(args, cfg);
-    audit(name, args, { ok: !result.isError }, Date.now() - started, cfg);
-    return { result };
+    result = await tool.run(args, cfg);
+    outcome = { ok: !result.isError };
   } catch (e) {
     const code = e instanceof ToolError ? e.code : 'INTERNAL_ERROR';
-    audit(name, args, { ok: false, code }, Date.now() - started, cfg);
     if (!(e instanceof ToolError)) console.error(`[mcp] tool ${name} threw:`, e);
-    return { result: failResult(code, e.message) };
+    result = failResult(code, e.message);
+    outcome = { ok: false, code };
   }
+  const ms = Date.now() - started;
+  audit(name, args, outcome, ms, cfg);
+  const text = (result.content || []).map(c => c.text || '').join('');
+  if (!outcome.code && result.isError) {
+    const m = /"code":"([A-Z_]+)"/.exec(text);
+    if (m) outcome.code = m[1];
+  }
+  // The job a call was about: its argument, or the one a build created.
+  let job = UUID_RE.test(String(args.job_id || '').trim()) ? String(args.job_id).trim() : null;
+  if (!job) { const m = /"job_id":"([0-9a-f-]{36})"/i.exec(text); if (m) job = m[1]; }
+  logCall(cfg, {
+    method: 'tools/call', tool: name, job_id: job, ok: outcome.ok, error_code: outcome.code || null,
+    arg_keys: Object.keys(args).join(',').slice(0, 300) || null,
+    args_bytes: Buffer.byteLength(JSON.stringify(args)), result_bytes: Buffer.byteLength(text), duration_ms: ms
+  });
+  return { result };
+}
+
+function logCall(cfg, row) {
+  if (!_logCall) return;
+  try {
+    _logCall({
+      connector_id: cfg && cfg.id != null ? cfg.id : null,
+      connector_name: (cfg && cfg.name) || '',
+      tool_profile: (cfg && cfg.toolProfile) || 'full',
+      tool: null, job_id: null, ok: true, error_code: null, arg_keys: null,
+      args_bytes: 0, result_bytes: 0, duration_ms: 0,
+      ...row
+    });
+  } catch (e) { /* logging must never break a call */ }
+}
+
+/** The tools a connector sees, shaped for tools/list. */
+function listedTools(profile) {
+  const lean = profile === 'lean';
+  return TOOLS.filter(t => !lean || t.lean).map(t => ({
+    name: t.name, title: t.title,
+    description: lean && t.leanDescription ? t.leanDescription : t.description,
+    inputSchema: lean && t.leanInputSchema ? t.leanInputSchema : t.inputSchema,
+    annotations: t.annotations
+  }));
 }
 
 async function dispatch(msg, cfg) {
@@ -1495,16 +1776,15 @@ async function dispatch(msg, cfg) {
           name: 'deal-forge',
           version: process.env.RENDER_GIT_COMMIT ? String(process.env.RENDER_GIT_COMMIT).slice(0, 7) : 'dev'
         },
-        instructions:
+        instructions: cfg && cfg.toolProfile === 'lean' ? LEAN_INSTRUCTIONS :
           'Deal Forge sales-asset pipeline. Start with list_jobs or get_job. To change anything a rep can change ' +
           '(invite titles, webinar title, deck slides, TAM, ROI inputs, brief fields, case studies, V1/V2), call ' +
           'get_editable_fields once, then edit_fields with every change in one call — no copy-paste. ' +
           'While a job builds or copy regenerates, keep the closer posted with get_progress (send its ' +
           'message_for_rep; wait next_check_in_seconds between checks). ' +
-          'To create a job properly: ' +
-          'prefetch_prospect (pick the Business Evaluation / Call 1 transcript and note the GHL-resolved rep) → ' +
-          'create_job with that transcript_id, rep_name and portal_version "v2" → update_icp with Apollo-valid tokens → rerun_apollo. ' +
-          'create_job with a bare email works but lets extract guess the call, which is a common source of bad jobs. ' +
+          'To get a job for a prospect, call build_job with their email: it reuses the job the nightly run already ' +
+          'made, or finds their Call 1 and builds one. Then wait_for_job, which waits on the server and returns the ' +
+          'links plus a QA list of what to fix (each with its edit_fields path). Fix those with one edit_fields call. ' +
           'Use get_portal_links to get the prospect-facing link to share with a customer (prospect_url) versus the ' +
           'rep editor link (editor_url). Tools that spend Apollo credits or Claude tokens, or that discard existing ' +
           'output, require confirm:true.'
@@ -1516,13 +1796,11 @@ async function dispatch(msg, cfg) {
       return null;
     case 'ping':
       return isNotification ? null : rpcOk(id, {});
-    case 'tools/list':
-      return rpcOk(id, {
-        tools: TOOLS.map(t => ({
-          name: t.name, title: t.title, description: t.description,
-          inputSchema: t.inputSchema, annotations: t.annotations
-        }))
-      });
+    case 'tools/list': {
+      const out = rpcOk(id, { tools: listedTools(cfg && cfg.toolProfile) });
+      logCall(cfg, { method: 'tools/list', result_bytes: Buffer.byteLength(JSON.stringify(out.result)) });
+      return out;
+    }
     case 'tools/call': {
       const params = msg.params || {};
       const outcome = await callTool(params.name, params.arguments, cfg);
